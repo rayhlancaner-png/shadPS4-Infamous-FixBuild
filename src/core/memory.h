@@ -29,6 +29,9 @@ class MemoryMapViewer;
 
 namespace Core {
 
+/// Returns the upper bound of PS4 direct memory for the active Neo/DevKit settings.
+[[nodiscard]] u64 GetInitialDirectMemSize() noexcept;
+
 constexpr u64 DEFAULT_MAPPING_BASE = 0x200000000;
 
 enum class MemoryProt : u32 {

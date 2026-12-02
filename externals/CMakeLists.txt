@@ -185,13 +185,13 @@ endif()
 # Dear ImGui
 add_library(Dear_ImGui
         imgui/imgui.cpp
-        imgui/imgui_demo.cpp
         imgui/imgui_draw.cpp
         imgui/imgui_internal.h
         imgui/imgui_tables.cpp
         imgui/imgui_widgets.cpp
 )
 target_include_directories(Dear_ImGui INTERFACE imgui/)
+target_compile_definitions(Dear_ImGui PUBLIC IMGUI_DISABLE_DEMO_WINDOWS)
 
 # Tracy
 if (CMAKE_BUILD_TYPE STREQUAL "Release")

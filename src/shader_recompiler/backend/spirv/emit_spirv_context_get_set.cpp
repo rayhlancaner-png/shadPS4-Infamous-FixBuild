@@ -71,8 +71,7 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
     }
     const auto [id, pointer_type] = buffer.Alias(PointerType::U32);
     const Id ptr{ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, index)};
-    const Id result{ctx.OpLoad(ctx.U32[1], ptr)};
-    return result;
+    return ctx.OpLoad(ctx.U32[1], ptr);
 }
 
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
@@ -287,6 +286,25 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 elemen
             // Emulates GCN's factor-scaled min/max blend: min/max(src*src, dst*dst).
             value = ctx.OpFMul(ctx.F32[1], value, value);
         }
+        // Prevent NaNs from poisoning downstream blending/tone-mapping, and clamp f16 MRT
+        // overflow/infinities to the maximum finite IEEE half-float value (65504.0).
+        if (!info.is_integer && info.component_type.value == ctx.F32[1].value) {
+            const auto mrt_fmt = ctx.runtime_info.hw.fs.color_buffers[index].data_format;
+            const Id zero = ctx.ConstF32(0.0f);
+            const Id is_nan = ctx.OpIsNan(ctx.U1[1], value);
+            value = ctx.OpSelect(ctx.F32[1], is_nan, zero, value);
+            if (mrt_fmt == AmdGpu::DataFormat::Format16 ||
+                mrt_fmt == AmdGpu::DataFormat::Format16_16 ||
+                mrt_fmt == AmdGpu::DataFormat::Format16_16_16_16) {
+                const Id bound = ctx.ConstF32(65504.0f);
+                const Id neg_bound = ctx.ConstF32(-65504.0f);
+                const Id abs_val = ctx.OpFAbs(ctx.F32[1], value);
+                const Id is_over = ctx.OpFOrdGreaterThan(ctx.U1[1], abs_val, bound);
+                const Id is_pos = ctx.OpFOrdGreaterThan(ctx.U1[1], value, zero);
+                const Id signed_max = ctx.OpSelect(ctx.F32[1], is_pos, bound, neg_bound);
+                value = ctx.OpSelect(ctx.F32[1], is_over, signed_max, value);
+            }
+        }
         if (info.num_components == 1) {
             return op_store(info.id);
         } else {
@@ -384,22 +402,75 @@ void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value) {
 template <u32 N, PointerType alias>
 static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     const auto& spv_buffer = ctx.buffers[handle];
-    if (const Id offset = spv_buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
-        address = ctx.OpIAdd(ctx.U32[1], address, offset);
+    const Id dword_offset = spv_buffer.Offset(PointerSize::B32);
+    const Id byte_offset = spv_buffer.Offset(PointerSize::B8);
+    if (Sirit::ValidId(dword_offset)) {
+        address = ctx.OpIAdd(ctx.U32[1], address, dword_offset);
     }
     const auto& data_types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
     const auto [id, pointer_type] = spv_buffer.Alias(alias);
 
-    boost::container::static_vector<Id, N> ids;
-    for (u32 i = 0; i < N; i++) {
-        const Id index_i = i == 0 ? address : ctx.OpIAdd(ctx.U32[1], address, ctx.ConstU32(i));
-        const Id ptr_i = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, index_i);
-        const Id result_i = ctx.OpLoad(data_types[1], ptr_i);
-        ids.push_back(result_i);
+    auto emit_aligned = [&] {
+        boost::container::static_vector<Id, N> ids;
+        for (u32 i = 0; i < N; i++) {
+            const Id index_i =
+                i == 0 ? address : ctx.OpIAdd(ctx.U32[1], address, ctx.ConstU32(i));
+            const Id ptr_i = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, index_i);
+            const Id result_i = ctx.OpLoad(data_types[1], ptr_i);
+            ids.push_back(result_i);
+        }
+        return N == 1 ? ids[0] : ctx.OpCompositeConstruct(data_types[N], ids);
+    };
+
+    auto emit_stitched = [&](Id shift_lo, Id shift_hi) {
+        const auto [u32_id, u32_ptr_type] = spv_buffer.Alias(PointerType::U32);
+        boost::container::static_vector<Id, N + 1> raw_dwords;
+        for (u32 i = 0; i <= N; i++) {
+            const Id index_i =
+                i == 0 ? address : ctx.OpIAdd(ctx.U32[1], address, ctx.ConstU32(i));
+            const Id ptr_i = ctx.OpAccessChain(u32_ptr_type, u32_id, ctx.u32_zero_value, index_i);
+            raw_dwords.push_back(ctx.OpLoad(ctx.U32[1], ptr_i));
+        }
+        boost::container::static_vector<Id, N> stitched_ids;
+        for (u32 i = 0; i < N; i++) {
+            const Id lo = ctx.OpShiftRightLogical(ctx.U32[1], raw_dwords[i], shift_lo);
+            const Id hi = ctx.OpShiftLeftLogical(ctx.U32[1], raw_dwords[i + 1], shift_hi);
+            Id combined = ctx.OpBitwiseOr(ctx.U32[1], lo, hi);
+            if constexpr (alias == PointerType::F32) {
+                combined = ctx.OpBitcast(ctx.F32[1], combined);
+            }
+            stitched_ids.push_back(combined);
+        }
+        return N == 1 ? stitched_ids[0] : ctx.OpCompositeConstruct(data_types[N], stitched_ids);
+    };
+
+    if (!Sirit::ValidId(byte_offset)) {
+        return emit_aligned();
     }
 
-    const Id result = N == 1 ? ids[0] : ctx.OpCompositeConstruct(data_types[N], ids);
-    return result;
+    // Check runtime push-constant byte offset (covers both aligned stream_buffer and unaligned arena).
+    const Id rem = ctx.OpBitwiseAnd(ctx.U32[1], byte_offset, ctx.ConstU32(3U));
+    const Id is_aligned = ctx.OpIEqual(ctx.U1[1], rem, ctx.u32_zero_value);
+    const Id aligned_label = ctx.OpLabel();
+    const Id unaligned_label = ctx.OpLabel();
+    const Id merge_label = ctx.OpLabel();
+
+    ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(is_aligned, aligned_label, unaligned_label);
+
+    ctx.AddLabel(aligned_label);
+    const Id aligned_result = emit_aligned();
+    ctx.OpBranch(merge_label);
+
+    ctx.AddLabel(unaligned_label);
+    const Id shift_lo = ctx.OpShiftLeftLogical(ctx.U32[1], rem, ctx.ConstU32(3U));
+    const Id shift_hi = ctx.OpISub(ctx.U32[1], ctx.ConstU32(32U), shift_lo);
+    const Id unaligned_result = emit_stitched(shift_lo, shift_hi);
+    ctx.OpBranch(merge_label);
+
+    ctx.AddLabel(merge_label);
+    return ctx.OpPhi(data_types[N], aligned_result, aligned_label, unaligned_result,
+                     unaligned_label);
 }
 
 Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {

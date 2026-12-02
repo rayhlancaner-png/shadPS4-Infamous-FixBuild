@@ -741,6 +741,11 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
     // buffers after the draw, so an upload over them waits for it.
     for (auto& range : ranges_merged) {
         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
+        if (size == 0) {
+            range.buffer = nullptr;
+            range.offset = 0;
+            continue;
+        }
         bool unwritten = false;
         std::tie(range.buffer, range.offset) =
             buffer_cache.ObtainBuffer(range.base_address, size, false, false, true, &unwritten);
@@ -762,10 +767,14 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
                     return buffer.base_address >= range.base_address &&
                            buffer.base_address < range.end_address;
                 });
-            ASSERT(host_buffer_info != ranges_merged.cend());
-            host_buffers.emplace_back(host_buffer_info->buffer->Handle());
-            host_offsets.push_back(host_buffer_info->offset + buffer.base_address -
-                                   host_buffer_info->base_address);
+            if (host_buffer_info != ranges_merged.cend() && host_buffer_info->buffer) {
+                host_buffers.emplace_back(host_buffer_info->buffer->Handle());
+                host_offsets.push_back(host_buffer_info->offset + buffer.base_address -
+                                       host_buffer_info->base_address);
+            } else {
+                host_buffers.emplace_back(VK_NULL_HANDLE);
+                host_offsets.push_back(0);
+            }
         } else {
             host_buffers.emplace_back(VK_NULL_HANDLE);
             host_offsets.push_back(0);
@@ -1040,10 +1049,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             }
         } else {
             const auto vsharp = desc.GetSharp(stage);
-            if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
+            const u64 clamped_size = (vsharp.base_address < 0x10000 || vsharp.GetSize() == 0)
+                                         ? 0
+                                         : memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+            if (clamped_size == 0) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
-                const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                const u64 size = clamped_size;
                 if (size != vsharp.GetSize()) {
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
@@ -1056,11 +1068,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {
-                    LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
-                                stage.pgm_hash);
+                    LOG_DEBUG(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
+                              stage.pgm_hash);
                 }
                 push_data.AddOffset(binding.buffer, adjust);
-                buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
+                const u64 aligned_range =
+                    std::min<u64>(Common::AlignUp(size + adjust, 4ULL),
+                                  buffer->SizeBytes() - offset_aligned);
+                buffer_infos.emplace_back(buffer->Handle(), offset_aligned, aligned_range);
                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.

@@ -1181,8 +1181,23 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     FIBER_EXIT;
 }
 
+
+
 Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb) {
     auto& queue = mapped_queues[GfxQueueId];
+    if (queue.dcb_buffer.capacity() < queue.dcb_buffer_offset + dcb.size() ||
+        queue.ccb_buffer.capacity() < queue.ccb_buffer_offset + ccb.size()) {
+        // Wait for active GPU tasks holding spans into the copy buffers before resetting/growing.
+        WaitGpuIdle();
+        queue.dcb_buffer_offset = 0;
+        queue.ccb_buffer_offset = 0;
+        if (queue.dcb_buffer.capacity() < dcb.size()) {
+            queue.dcb_buffer.reserve(dcb.size() * 2);
+        }
+        if (queue.ccb_buffer.capacity() < ccb.size()) {
+            queue.ccb_buffer.reserve(ccb.size() * 2);
+        }
+    }
     ASSERT_MSG(queue.dcb_buffer.capacity() >= queue.dcb_buffer_offset + dcb.size(),
                "dcb copy buffer out of reserved space");
     ASSERT_MSG(queue.ccb_buffer.capacity() >= queue.ccb_buffer_offset + ccb.size(),
