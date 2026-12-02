@@ -471,11 +471,14 @@ void GraphicsPipeline::Compile(const CompileInputs& inputs) {
          RetryPipelineCreation(created.result, attempt, "graphics", inputs.debug_str); ++attempt) {
         created = device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
     }
-    ASSERT_MSG(created.result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
-               vk::to_string(created.result));
-    LogPipelineCreation("graphics", inputs.debug_str, start);
-    SetObjectName(device, *created.value, "Graphics Pipeline {}", inputs.debug_str);
-    pipeline = std::move(created.value);
+    if (created.result == vk::Result::eSuccess && created.value) {
+        LogPipelineCreation("graphics", inputs.debug_str, start);
+        SetObjectName(device, *created.value, "Graphics Pipeline {}", inputs.debug_str);
+        pipeline = std::move(created.value);
+    } else {
+        LOG_ERROR(Render_Vulkan, "Graphics pipeline compilation failed ({}), skipping to avoid driver crash: {}",
+                  vk::to_string(created.result), inputs.debug_str);
+    }
 }
 
 GraphicsPipeline::~GraphicsPipeline() {

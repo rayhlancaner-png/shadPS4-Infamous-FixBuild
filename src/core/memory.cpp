@@ -17,6 +17,14 @@
 
 namespace Core {
 
+u64 GetInitialDirectMemSize() noexcept {
+    const bool is_neo = EmulatorSettings.IsNeo();
+    if (EmulatorSettings.IsDevKit()) {
+        return is_neo ? ORBIS_KERNEL_TOTAL_MEM_DEV_PRO : ORBIS_KERNEL_TOTAL_MEM_DEV;
+    }
+    return is_neo ? ORBIS_KERNEL_TOTAL_MEM_PRO : ORBIS_KERNEL_TOTAL_MEM;
+}
+
 MemoryManager::MemoryManager() {
     LOG_INFO(Kernel_Vmm, "Virtual memory space initialized with regions:");
 
@@ -30,7 +38,7 @@ MemoryManager::MemoryManager() {
     }
 
     // Pre-initialize direct backing
-    auto total_size = ORBIS_KERNEL_TOTAL_MEM_DEV_PRO;
+    auto total_size = GetInitialDirectMemSize();
     s32 extra_dmem = EmulatorSettings.GetExtraDmemInMBytes();
     if (extra_dmem != 0) {
         total_size += extra_dmem * 1_MB;
@@ -127,11 +135,19 @@ u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
     }
 
     std::shared_lock lk{mutex};
-    ASSERT_MSG(IsValidMapping(virtual_addr), "Attempted to access invalid address {:#x}",
-               virtual_addr);
+    if (!IsValidMapping(virtual_addr)) {
+        LOG_ERROR(Kernel_Vmm, "ClampRangeSize: invalid address {:#x} (size={:#x}), skipping",
+                  virtual_addr, size);
+        return 0;
+    }
 
     // Clamp size to the remaining size of the current VMA.
     auto vma = FindVMA(virtual_addr);
+    if (vma == vma_map.end() || !vma->second.IsMapped()) {
+        LOG_ERROR(Kernel_Vmm, "ClampRangeSize: unmapped address {:#x} (size={:#x}), skipping",
+                  virtual_addr, size);
+        return 0;
+    }
     u64 clamped_size = vma->second.base + vma->second.size - virtual_addr;
     ++vma;
 

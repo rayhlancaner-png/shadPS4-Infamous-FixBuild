@@ -256,21 +256,120 @@ public:
         Record([](vk::CommandBuffer cmd) { cmd.endRendering(); });
     }
 
+    static vk::PipelineStageFlags StageFlags2To1(vk::PipelineStageFlags2 flags) noexcept {
+        const u64 raw = static_cast<u64>(flags);
+        u32 out = static_cast<u32>(raw & 0xFFFFFFFFULL);
+        // Synchronization2-only transfer stages map to VK_PIPELINE_STAGE_TRANSFER_BIT.
+        if (raw & (0x100000000ULL | 0x200000000ULL | 0x400000000ULL | 0x800000000ULL)) {
+            out |= static_cast<u32>(vk::PipelineStageFlagBits::eTransfer);
+        }
+        // Synchronization2-only vertex input stages map to VK_PIPELINE_STAGE_VERTEX_INPUT_BIT.
+        if (raw & (0x1000000000ULL | 0x2000000000ULL)) {
+            out |= static_cast<u32>(vk::PipelineStageFlagBits::eVertexInput);
+        }
+        return vk::PipelineStageFlags{out};
+    }
+
+    static vk::AccessFlags AccessFlags2To1(vk::AccessFlags2 flags) noexcept {
+        const u64 raw = static_cast<u64>(flags);
+        u32 out = static_cast<u32>(raw & 0xFFFFFFFFULL);
+        if (raw & (0x100000000ULL | 0x200000000ULL)) {
+            out |= static_cast<u32>(vk::AccessFlagBits::eShaderRead);
+        }
+        if (raw & 0x400000000ULL) {
+            out |= static_cast<u32>(vk::AccessFlagBits::eShaderWrite);
+        }
+        return vk::AccessFlags{out};
+    }
+
     void pipelineBarrier2(const vk::DependencyInfo& info) const {
-        if (!stream) {
-            cmdbuf.pipelineBarrier2(info);
+        ASSERT_MSG(!info.pNext, "Dependency info extensions are not copied");
+
+        // Older AMD Polaris Vulkan drivers (amdvlk64.dll 2.0.279) have a null-pointer bug inside
+        // vkCmdPipelineBarrier2 when translating many VkImageMemoryBarrier2 structs in a command
+        // buffer scratch arena. Emitting Vulkan 1.0 vkCmdPipelineBarrier avoids that code path.
+        thread_local std::vector<vk::MemoryBarrier> mem_barriers;
+        thread_local std::vector<vk::BufferMemoryBarrier> buf_barriers;
+        thread_local std::vector<vk::ImageMemoryBarrier> img_barriers;
+        mem_barriers.clear();
+        buf_barriers.clear();
+        img_barriers.clear();
+
+        vk::PipelineStageFlags src_stages{};
+        vk::PipelineStageFlags dst_stages{};
+        bool has_src_access = false;
+        bool has_dst_access = false;
+
+        for (u32 i = 0; i < info.memoryBarrierCount; ++i) {
+            const auto& b = info.pMemoryBarriers[i];
+            const auto src_acc = AccessFlags2To1(b.srcAccessMask);
+            const auto dst_acc = AccessFlags2To1(b.dstAccessMask);
+            src_stages |= StageFlags2To1(b.srcStageMask);
+            dst_stages |= StageFlags2To1(b.dstStageMask);
+            has_src_access |= bool(src_acc);
+            has_dst_access |= bool(dst_acc);
+            mem_barriers.push_back(vk::MemoryBarrier{
+                .srcAccessMask = src_acc,
+                .dstAccessMask = dst_acc,
+            });
+        }
+        for (u32 i = 0; i < info.bufferMemoryBarrierCount; ++i) {
+            const auto& b = info.pBufferMemoryBarriers[i];
+            if (!b.buffer) {
+                continue;
+            }
+            const auto src_acc = AccessFlags2To1(b.srcAccessMask);
+            const auto dst_acc = AccessFlags2To1(b.dstAccessMask);
+            src_stages |= StageFlags2To1(b.srcStageMask);
+            dst_stages |= StageFlags2To1(b.dstStageMask);
+            has_src_access |= bool(src_acc);
+            has_dst_access |= bool(dst_acc);
+            buf_barriers.push_back(vk::BufferMemoryBarrier{
+                .srcAccessMask = src_acc,
+                .dstAccessMask = dst_acc,
+                .srcQueueFamilyIndex = b.srcQueueFamilyIndex,
+                .dstQueueFamilyIndex = b.dstQueueFamilyIndex,
+                .buffer = b.buffer,
+                .offset = b.offset,
+                .size = b.size,
+            });
+        }
+        for (u32 i = 0; i < info.imageMemoryBarrierCount; ++i) {
+            const auto& b = info.pImageMemoryBarriers[i];
+            if (!b.image) {
+                continue;
+            }
+            const auto src_acc = AccessFlags2To1(b.srcAccessMask);
+            const auto dst_acc = AccessFlags2To1(b.dstAccessMask);
+            src_stages |= StageFlags2To1(b.srcStageMask);
+            dst_stages |= StageFlags2To1(b.dstStageMask);
+            has_src_access |= bool(src_acc);
+            has_dst_access |= bool(dst_acc);
+            img_barriers.push_back(vk::ImageMemoryBarrier{
+                .srcAccessMask = src_acc,
+                .dstAccessMask = dst_acc,
+                .oldLayout = b.oldLayout,
+                .newLayout = b.newLayout,
+                .srcQueueFamilyIndex = b.srcQueueFamilyIndex,
+                .dstQueueFamilyIndex = b.dstQueueFamilyIndex,
+                .image = b.image,
+                .subresourceRange = b.subresourceRange,
+            });
+        }
+
+        if (mem_barriers.empty() && buf_barriers.empty() && img_barriers.empty()) {
             return;
         }
-        ASSERT_MSG(!info.pNext, "Dependency info extensions are not copied");
-        const auto copies =
-            CopyArrays(std::span{info.pMemoryBarriers, info.memoryBarrierCount},
-                       std::span{info.pBufferMemoryBarriers, info.bufferMemoryBarrierCount},
-                       std::span{info.pImageMemoryBarriers, info.imageMemoryBarrierCount});
-        vk::DependencyInfo copy = info;
-        copy.pMemoryBarriers = std::get<0>(copies);
-        copy.pBufferMemoryBarriers = std::get<1>(copies);
-        copy.pImageMemoryBarriers = std::get<2>(copies);
-        Record([=](vk::CommandBuffer cmd) { cmd.pipelineBarrier2(copy); });
+        if (!src_stages) {
+            src_stages = has_src_access ? vk::PipelineStageFlagBits::eAllCommands
+                                        : vk::PipelineStageFlagBits::eTopOfPipe;
+        }
+        if (!dst_stages) {
+            dst_stages = has_dst_access ? vk::PipelineStageFlagBits::eAllCommands
+                                        : vk::PipelineStageFlagBits::eBottomOfPipe;
+        }
+        pipelineBarrier(src_stages, dst_stages, info.dependencyFlags, mem_barriers, buf_barriers,
+                        img_barriers);
     }
 
     void pipelineBarrier(vk::PipelineStageFlags src_stages, vk::PipelineStageFlags dst_stages,

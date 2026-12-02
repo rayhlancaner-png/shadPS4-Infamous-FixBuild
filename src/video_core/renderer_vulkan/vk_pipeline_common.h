@@ -43,12 +43,17 @@ public:
         if (optimize_job && optimize_job->IsDone()) {
             SwapInOptimized();
         }
-        return *pipeline;
+        return pipeline ? *pipeline : vk::Pipeline{};
     }
 
     /// Returns true once the pipeline can be bound without waiting for the compiler.
     [[nodiscard]] bool IsReady() const noexcept {
         return !compile_job || compile_job->IsDone();
+    }
+
+    /// Returns true if the pipeline was successfully compiled by the driver.
+    [[nodiscard]] bool IsValid() const noexcept {
+        return bool(pipeline);
     }
 
     /// Waits for the pipeline to finish compiling, compiling it on this thread if no compiler

@@ -233,7 +233,7 @@ Id EmitContext::GetBufferSize(const u32 sharp_idx) {
 }
 
 void EmitContext::DefineBufferProperties() {
-    if (!profile.needs_buffer_offsets) {
+    if (!profile.needs_buffer_offsets && sw_stage != SwStage::Vertex) {
         return;
     }
     for (u32 i = 0; i < buffers.size(); i++) {
@@ -260,7 +260,7 @@ void EmitContext::DefineBufferProperties() {
             Name(buf_word_offset, fmt::format("buf{}_word_off", binding));
             buffer.Offset(PointerSize::B16) = buf_word_offset;
         }
-        if (True(desc.used_types & IR::Type::U32)) {
+        if (True(desc.used_types & (IR::Type::U32 | IR::Type::F32))) {
             const Id buf_dword_offset{OpShiftRightLogical(U32[1], buf_offset, ConstU32(2U))};
             Name(buf_dword_offset, fmt::format("buf{}_dword_off", binding));
             buffer.Offset(PointerSize::B32) = buf_dword_offset;
@@ -867,7 +867,11 @@ void EmitContext::DefineBuffers() {
             spv_buffer.Alias(PointerType::U64) =
                 DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64);
         }
-        if (True(desc.used_types & IR::Type::U32)) {
+        const bool needs_u32_alias =
+            True(desc.used_types & IR::Type::U32) ||
+            ((profile.needs_buffer_offsets || sw_stage == SwStage::Vertex) &&
+             True(desc.used_types & IR::Type::F32));
+        if (needs_u32_alias) {
             spv_buffer.Alias(PointerType::U32) =
                 DefineBuffer(desc.is_written, is_coherent, 2, desc.buffer_type, U32[1]);
         }
@@ -1102,8 +1106,8 @@ Id EmitContext::DefineFloat32ToUfloatM5(u32 mantissa_bits, const std::string_vie
     AddLabel();
 
     const auto raw_value{OpBitcast(U32[1], value)};
-    const auto exponent{
-        OpBitcast(S32[1], OpBitFieldSExtract(U32[1], raw_value, ConstU32(23U), ConstU32(8U)))};
+    const auto biased_exponent{OpBitFieldUExtract(U32[1], raw_value, ConstU32(23U), ConstU32(8U))};
+    const auto exponent{OpISub(S32[1], OpBitcast(S32[1], biased_exponent), ConstS32(127))};
     const auto sign{OpBitFieldUExtract(U32[1], raw_value, ConstU32(31U), ConstU32(1U))};
 
     const auto is_zero{OpLogicalOr(U1[1], OpIEqual(U1[1], raw_value, ConstU32(0U)),
@@ -1134,18 +1138,23 @@ Id EmitContext::DefineFloat32ToUfloatM5(u32 mantissa_bits, const std::string_vie
         OpSelect(U32[1], norm_overflow, OpShiftRightLogical(U32[1], norm_mantissa, ConstU32(1U)),
                  norm_mantissa),
         ConstU32((1U << mantissa_bits) - 1))};
-    const auto norm_final_exponent{OpBitcast(
-        U32[1],
-        OpIAdd(S32[1],
-               OpSelect(S32[1], norm_overflow, OpIAdd(S32[1], exponent, ConstS32(1)), exponent),
-               ConstS32(15)))};
+    const auto norm_final_exponent_s32{OpIAdd(
+        S32[1],
+        OpSelect(S32[1], norm_overflow, OpIAdd(S32[1], exponent, ConstS32(1)), exponent),
+        ConstS32(15))};
+    const auto is_overflow{OpSGreaterThanEqual(U1[1], norm_final_exponent_s32, ConstS32(31))};
+    const auto norm_final_exponent{OpBitcast(U32[1], norm_final_exponent_s32)};
     const auto norm{OpBitFieldInsert(U32[1], norm_final_mantissa, norm_final_exponent,
                                      ConstU32(mantissa_bits), ConstU32(5U))};
+    const auto max_finite{
+        ConstU32((30U << mantissa_bits) | ((1U << mantissa_bits) - 1U))};
 
-    const auto result{OpSelect(U32[1], is_zero, ConstU32(0U),
-                               OpSelect(U32[1], is_nan, ConstU32(31u << mantissa_bits | 1U),
-                                        OpSelect(U32[1], is_inf, ConstU32(31U << mantissa_bits),
-                                                 OpSelect(U32[1], is_denorm, denorm, norm))))};
+    const auto result{OpSelect(
+        U32[1], is_zero, ConstU32(0U),
+        OpSelect(U32[1], is_nan, ConstU32(31u << mantissa_bits | 1U),
+                 OpSelect(U32[1], is_inf, ConstU32(31U << mantissa_bits),
+                          OpSelect(U32[1], is_denorm, denorm,
+                                   OpSelect(U32[1], is_overflow, max_finite, norm)))))};
 
     OpReturnValue(result);
     OpFunctionEnd();

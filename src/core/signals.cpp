@@ -6,6 +6,7 @@
 #include "common/assert.h"
 #include "common/decoder.h"
 #include "common/signal_context.h"
+#include "common/tuning.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
@@ -14,7 +15,63 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <Zydis/Zydis.h>
 static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
+
+static void FormatModuleOffset(PVOID addr, char* out, size_t out_size) {
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(addr), &mod) &&
+        mod) {
+        char path[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameA(mod, path, MAX_PATH);
+        const char* name = path;
+        for (DWORD i = 0; i < len; ++i) {
+            if (path[i] == '\\' || path[i] == '/') {
+                name = path + i + 1;
+            }
+        }
+        const auto offset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
+        snprintf(out, out_size, "%s+0x%llx", name, static_cast<unsigned long long>(offset));
+    } else {
+        snprintf(out, out_size, "0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr)));
+    }
+}
+
+static void LogHostFaultBacktrace(DWORD code, PVOID address, PEXCEPTION_RECORD rec) {
+    char loc[160]{};
+    FormatModuleOffset(address, loc, sizeof(loc));
+    const uintptr_t fault_addr =
+        (rec && rec->NumberParameters >= 2) ? static_cast<uintptr_t>(rec->ExceptionInformation[1]) : 0;
+    LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {} ({}) fault_addr={:#x}",
+                 code, address, loc, fault_addr);
+
+    void* frames[12]{};
+    const USHORT count = CaptureStackBackTrace(0, 12, frames, nullptr);
+    for (USHORT i = 0; i < count; ++i) {
+        char frame_loc[160]{};
+        FormatModuleOffset(frames[i], frame_loc, sizeof(frame_loc));
+        LOG_CRITICAL(Debug, "  frame[{}]: {}", i, frame_loc);
+    }
+}
+
+// Try to advance RIP past the faulting instruction so that
+// host-driver Access Violations (e.g. inside amdvlk64.dll)
+// do not kill the whole emulator.
+static bool TrySkipInstruction(PCONTEXT ctx) {
+    ZydisDecodedInstruction inst;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    ZydisDecoder decoder;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    const auto status = ZydisDecoderDecodeFull(
+        &decoder, reinterpret_cast<const void*>(ctx->Rip), 15, &inst, ops);
+    if (ZYAN_SUCCESS(status) && inst.length > 0) {
+        ctx->Rip += inst.length;
+        return true;
+    }
+    return false;
+}
 #else
 #include <csignal>
 #include <pthread.h>
@@ -138,10 +195,43 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         }
     }
 
+    // Normal C++ exceptions (0xe06d7363) must unwind through try/catch handlers.
+    if (code == 0xe06d7363) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
     const bool report_unhandled =
         use_static_windows_guest_red_zone_protection ? static_protection_exception : true;
     if (report_unhandled) {
-        LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}", code, address);
+        static const bool soft_recovery = Common::Tune("SHAD_HOST_SOFT_RECOVERY", 1) != 0;
+        thread_local u32 logged_faults = 0;
+        thread_local u32 total_skips = 0;
+        thread_local PVOID last_rip = nullptr;
+        thread_local u32 same_rip_hits = 0;
+
+        if (logged_faults < 8) {
+            LogHostFaultBacktrace(code, address, pExp ? pExp->ExceptionRecord : nullptr);
+            ++logged_faults;
+        }
+
+        if (address == last_rip) {
+            ++same_rip_hits;
+        } else {
+            last_rip = address;
+            same_rip_hits = 1;
+        }
+
+        if (soft_recovery && same_rip_hits <= 8 && total_skips < 512) {
+            if (code == EXCEPTION_ACCESS_VIOLATION && pExp && pExp->ContextRecord) {
+                if (TrySkipInstruction(pExp->ContextRecord)) {
+                    ++total_skips;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+        }
+
+        LOG_CRITICAL(Debug, "Fatal unhandled exception code {:#x} at {} (skips={}, same_rip={})",
+                     code, address, total_skips, same_rip_hits);
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
     }
 

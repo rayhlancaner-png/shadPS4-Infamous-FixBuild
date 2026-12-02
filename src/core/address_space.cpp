@@ -192,9 +192,11 @@ struct AddressSpace::Impl {
         user_base = reinterpret_cast<u8*>(USER_MIN);
         user_size = supported_user_max - USER_MIN - 1;
 
-        // Increase BackingSize to account for config options.
-        BackingSize += EmulatorSettings.GetExtraDmemInMBytes() * 1_MB +
-                       EmulatorSettings.GetExtraFmemInMBytes() * 1_MB;
+        // Size backing file to the active Neo/DevKit memory profile so non-Pro runs don't
+        // over-commit 8.25 GB of host virtual memory at startup.
+        BackingSize = GetInitialDirectMemSize() + ORBIS_KERNEL_FLEXIBLE_MEMORY_SIZE +
+                      EmulatorSettings.GetExtraDmemInMBytes() * 1_MB +
+                      EmulatorSettings.GetExtraFmemInMBytes() * 1_MB;
 
         // Allocate backing file that represents the total physical memory.
         backing_handle = CreateFileMapping2(INVALID_HANDLE_VALUE, nullptr, FILE_MAP_ALL_ACCESS,

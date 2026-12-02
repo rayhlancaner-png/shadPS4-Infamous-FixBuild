@@ -366,7 +366,23 @@ void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id 
         image_ptr = ctx.OpAccessChain(single_image_ptr_type, image_ptr, std::array{lod});
     }
     const Id image = ctx.OpLoad(texture.image_type, image_ptr);
-    const Id texel = texture.is_integer ? ctx.OpBitcast(color_type, color) : color;
+    // Same floating-point store semantics as the MRT path: keep NaN from poisoning downstream
+    // passes and saturate infinities/overflow into the f16-representable range.
+    Id sanitized_color = color;
+    if (!texture.is_integer) {
+        const Id zero4 = ctx.ConstF32(0.0f, 0.0f, 0.0f, 0.0f);
+        const Id f16_max4 = ctx.ConstF32(65504.0f, 65504.0f, 65504.0f, 65504.0f);
+        const Id neg_max4 = ctx.ConstF32(-65504.0f, -65504.0f, -65504.0f, -65504.0f);
+        const Id is_nan4 = ctx.OpIsNan(ctx.U1[4], sanitized_color);
+        const Id abs4 = ctx.OpFAbs(ctx.F32[4], sanitized_color);
+        const Id is_over4 = ctx.OpFOrdGreaterThan(ctx.U1[4], abs4, f16_max4);
+        const Id is_pos4 = ctx.OpFOrdGreaterThan(ctx.U1[4], sanitized_color, zero4);
+        const Id signed_max4 = ctx.OpSelect(ctx.F32[4], is_pos4, f16_max4, neg_max4);
+        sanitized_color = ctx.OpSelect(ctx.F32[4], is_nan4, zero4,
+                                       ctx.OpSelect(ctx.F32[4], is_over4, signed_max4,
+                                                    sanitized_color));
+    }
+    const Id texel = texture.is_integer ? ctx.OpBitcast(color_type, sanitized_color) : sanitized_color;
     ctx.OpImageWrite(image, fixed_coords, texel, operands.mask, operands.operands);
 }
 

@@ -417,6 +417,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 }
 
 const GraphicsPipeline* PipelineCache::ReadyGraphicsPipeline(GraphicsPipeline* pipeline) {
+    if (!pipeline) {
+        return nullptr;
+    }
     if (!pipeline->IsReady()) {
         // A pipeline met in game is still compiling: skip its draws for these few frames instead
         // of stalling the GPU thread. Pipelines from the pipeline cache are waited for, since
@@ -425,6 +428,9 @@ const GraphicsPipeline* PipelineCache::ReadyGraphicsPipeline(GraphicsPipeline* p
             return nullptr;
         }
         pipeline->WaitReady();
+    }
+    if (!pipeline->IsValid()) {
+        return nullptr;
     }
     return pipeline;
 }
