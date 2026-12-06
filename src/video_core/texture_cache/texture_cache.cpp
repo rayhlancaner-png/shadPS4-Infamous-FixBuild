@@ -535,6 +535,33 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     return new_image_id;
 }
 
+ImageId TextureCache::CopyForFeedback(ImageId image_id) {
+    const ImageInfo& info = slot_images[image_id].info;
+    const auto it = std::ranges::find_if(feedback_copies, [&](ImageId copy_id) {
+        const ImageInfo& copy_info = slot_images[copy_id].info;
+        return copy_info.pixel_format == info.pixel_format && copy_info.type == info.type &&
+               copy_info.size == info.size && copy_info.resources == info.resources &&
+               copy_info.num_samples == info.num_samples &&
+               copy_info.props.is_depth == info.props.is_depth;
+    });
+    ImageId copy_id;
+    if (it != feedback_copies.end()) {
+        copy_id = *it;
+    } else {
+        const ImageInfo copy_info = info;
+        copy_id = slot_images.Insert(instance, runtime, slot_image_views, copy_info);
+        feedback_copies.push_back(copy_id);
+        LOG_INFO(Render_Vulkan,
+                 "Draws sampling a {}x{} {} image they draw to read a copy of it, as made before "
+                 "the draw",
+                 copy_info.size.width, copy_info.size.height,
+                 vk::to_string(copy_info.pixel_format));
+    }
+    // Looked up again, as inserting may have moved the images.
+    runtime.CopyImage(&slot_images[image_id], &slot_images[copy_id]);
+    return copy_id;
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);

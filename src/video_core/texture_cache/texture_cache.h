@@ -196,6 +196,10 @@ public:
     /// Creates a new image with provided image info and copies subresources from image_id
     [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
 
+    /// Returns an image holding a copy of what the image holds now, for a draw sampling an image
+    /// it also draws to. The copy isn't registered: it only stands in for the image in the draw.
+    [[nodiscard]] ImageId CopyForFeedback(ImageId image_id);
+
     /// Reuploads image contents.
     void RefreshImage(Image& image);
 
@@ -439,6 +443,9 @@ private:
     PageManager& tracker;
     PageTable page_table;
     Common::SlotVector<Image> slot_images;
+    /// Images copies for draws sampling what they draw to are made in, one for each kind of
+    /// image, used again by each such draw.
+    std::vector<ImageId> feedback_copies;
     Common::SlotVector<ImageView> slot_image_views;
     Common::SlotVector<Sampler> slot_samplers;
     BlitHelper blit_helper;

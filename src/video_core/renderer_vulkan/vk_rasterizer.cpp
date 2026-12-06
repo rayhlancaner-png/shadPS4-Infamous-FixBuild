@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <filesystem>
+#include <span>
+
 #include "common/debug.h"
+#include "common/path_util.h"
 #include "common/perf_profiler.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -64,6 +71,25 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         buffer_cache.SubmitPendingArenaBinds(info);
     });
 
+    // The game's ZPASS counters, which it decides from whether a light flare or the like is
+    // hidden, are counted with occlusion queries.
+    const vk::QueryPoolCreateInfo occlusion_pool_ci = {
+        .queryType = vk::QueryType::eOcclusion,
+        .queryCount = NumOcclusionQueries,
+    };
+    auto [occlusion_result, new_occlusion_pool] =
+        instance.GetDevice().createQueryPoolUnique(occlusion_pool_ci);
+    if (occlusion_result == vk::Result::eSuccess) {
+        occlusion_pool = std::move(new_occlusion_pool);
+        if (instance.GetPhysicalDevice().getFeatures().occlusionQueryPrecise) {
+            occlusion_control = vk::QueryControlFlagBits::ePrecise;
+        }
+        // A query has to end in the command buffer it began in.
+        scheduler.SetSessionCallback([this] { EndOcclusionSegment(); });
+    } else {
+        LOG_WARNING(Render_Vulkan, "Occlusion queries unavailable, ZPASS counters are stand-ins");
+    }
+
     if (const auto async_queue = instance.GetAsyncQueue()) {
         async_scheduler =
             std::make_unique<Scheduler>(instance, scheduler.RecordsOnThread(), async_queue);
@@ -96,6 +122,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 }
 
 Rasterizer::~Rasterizer() {
+    if (occlusion_pool) {
+        EndOcclusionSegment();
+        scheduler.SetSessionCallback({});
+    }
     if (async_scheduler) {
         runtime.FlushAsync();
         async_scheduler->Finish();
@@ -107,17 +137,26 @@ bool Rasterizer::FilterDraw() {
     const auto& regs = liverpool->regs;
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::EliminateFastClear) {
         // Clears the render target if FCE is launched before any draws
+        if (IsTracing()) {
+            TraceCommand("fast_clear_eliminate", nullptr, true);
+        }
         EliminateFastClear();
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
         // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
         LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
+        if (IsTracing()) {
+            TraceCommand("fmask_decompress_skipped", nullptr, true);
+        }
         ScopedMarkerInsert("FmaskDecompress");
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Resolve) {
         LOG_TRACE(Render_Vulkan, "Resolve pass");
+        if (IsTracing()) {
+            TraceCommand("resolve", nullptr, true);
+        }
         Resolve();
         return false;
     }
@@ -143,6 +182,9 @@ bool Rasterizer::FilterDraw() {
         // do a copy from one depth-stencil surface to another, without a pixel shader.
         // We need to detect this case and perform the copy, otherwise it will have no effect.
         LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
+        if (IsTracing()) {
+            TraceCommand("depth_stencil_copy", nullptr, true);
+        }
         DepthStencilCopy(depth_copy, stencil_copy);
         return false;
     }
@@ -282,8 +324,18 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     PrepareRenderState(pipeline);
-    if (!BindResources(pipeline)) {
+    // Passes over the screen, like the steps of the game's SMAA, may sample what they draw to,
+    // pixels around the one drawn included. On the console they read what was drawn before: the
+    // GPU's color writes don't reach its texture caches until they are flushed. Here they'd read
+    // pixels the draw is drawing over meanwhile, so they read a copy made before it.
+    copy_feedback_reads = !is_indexed && regs.num_indices <= 6;
+    const bool bound = BindResources(pipeline);
+    copy_feedback_reads = false;
+    if (!bound) {
         return;
+    }
+    if (IsTracing()) {
+        TraceCommand(is_indexed ? "draw_indexed" : "draw", pipeline, true);
     }
     const auto state = BeginRendering(pipeline);
     // Before anything of the draw itself is recorded, which has to go with it.
@@ -315,6 +367,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
+    BeginOcclusionSegment();
     scheduler.BeginRendering(state);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -366,6 +419,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (!BindResources(pipeline)) {
         return;
     }
+    if (IsTracing()) {
+        TraceCommand(is_indexed ? "draw_indexed_indirect" : "draw_indirect", pipeline, true);
+    }
     const auto state = BeginRendering(pipeline);
     // Before anything of the draw itself is recorded, which has to go with it.
     scheduler.SubmitIfWorkPiledUp(state);
@@ -399,6 +455,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
+    BeginOcclusionSegment();
     scheduler.BeginRendering(state);
 
     const auto cmdbuf = scheduler.CommandBuffer();
@@ -458,6 +515,9 @@ void Rasterizer::DispatchDirect() {
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     if (ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
+        if (IsTracing()) {
+            TraceCommand("dispatch_hle", pipeline, false);
+        }
         return;
     }
 
@@ -469,6 +529,11 @@ void Rasterizer::DispatchDirect() {
     runtime.SetRecordingForAsync(try_async);
     const bool bound = BindResources(pipeline);
     runtime.SetRecordingForAsync(false);
+    if (IsTracing()) {
+        TraceCommand(fmt::format("dispatch{} {}x{}x{}", bound ? "" : "_handled", cs_program.dim_x,
+                                 cs_program.dim_y, cs_program.dim_z),
+                     pipeline, false);
+    }
     if (!bound) {
         return;
     }
@@ -575,6 +640,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     if (!BindResources(pipeline)) {
         return;
     }
+    if (IsTracing()) {
+        TraceCommand("dispatch_indirect", pipeline, false);
+    }
 
     const auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
@@ -634,6 +702,205 @@ void Rasterizer::OnFence() {
         // The game is told the compute ring's work is done, and reads what it wrote next.
         runtime.FlushAsync();
     }
+}
+
+void Rasterizer::BeginOcclusionSegment() {
+    // Only draws inside a query of the game are counted.
+    if (open_occlusion_queries.empty() || occlusion_counting) {
+        return;
+    }
+    // Queries that began outside of a render pass may span several. A query is used again long
+    // after the query of the game it counted for ended, and resetting it waits for the copies of
+    // its result recorded before.
+    scheduler.EndRendering();
+    const u32 query = static_cast<u32>(occlusion_segments_begun % NumOcclusionQueries);
+    const auto cmdbuf = scheduler.CommandBuffer();
+    cmdbuf.resetQueryPool(*occlusion_pool, query, 1);
+    cmdbuf.beginQuery(*occlusion_pool, query, occlusion_control);
+    occlusion_counting = true;
+    occlusion_query = query;
+    ++occlusion_segments_begun;
+}
+
+void Rasterizer::EndOcclusionSegment() {
+    if (!occlusion_counting) {
+        return;
+    }
+    scheduler.EndRendering();
+    scheduler.CommandBuffer().endQuery(*occlusion_pool, occlusion_query);
+    occlusion_counting = false;
+}
+
+bool Rasterizer::DumpOcclusionCounters(VAddr address, u32 num_counter_pairs) {
+    if (!occlusion_pool) {
+        return false;
+    }
+    if (!std::exchange(occlusion_used, true)) {
+        LOG_INFO(Render_Vulkan, "ZPASS counters are counted with occlusion queries{}",
+                 occlusion_control ? ", precise" : "");
+    }
+    EndOcclusionSegment();
+
+    // The end counter of a pair follows its begin counter.
+    const auto open = std::ranges::find(open_occlusion_queries, address - sizeof(u64),
+                                        &OpenOcclusionQuery::address);
+    if (open != open_occlusion_queries.end()) {
+        const OpenOcclusionQuery query = *open;
+        open_occlusion_queries.erase(open);
+        WriteOcclusionCounters(query.address, num_counter_pairs, query.first_segment);
+        const u64 ended = ++occlusion_stats.ended;
+        if ((ended <= 1024 && std::has_single_bit(ended)) || ended % 16384 == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "ZPASS queries: {} begun, {} ended, {} dropped, {} over too many segments, "
+                     "{} segments",
+                     occlusion_stats.begun, ended, occlusion_stats.dropped,
+                     occlusion_stats.too_many_segments, occlusion_stats.segments);
+        }
+        return true;
+    }
+
+    // A begin: what is drawn from here on is counted for it. Its begin counters are written with
+    // its end counters, as the game only reads them together.
+    occlusion_stats.dropped += std::erase_if(
+        open_occlusion_queries, [address](const auto& query) { return query.address == address; });
+    if (open_occlusion_queries.size() >= MaxOpenOcclusionQueries) {
+        open_occlusion_queries.erase(open_occlusion_queries.begin());
+        ++occlusion_stats.dropped;
+    }
+    open_occlusion_queries.push_back({address, occlusion_segments_begun});
+    ++occlusion_stats.begun;
+    return true;
+}
+
+void Rasterizer::WriteOcclusionCounters(VAddr address, u32 num_pairs, u64 first_segment) {
+    // Bit 63 of each counter tells the game it was written.
+    static constexpr u64 CounterValid = 1ULL << 63;
+    // Told when the samples couldn't be counted, as if all the game drew was visible.
+    static constexpr u64 AllVisibleSamples = 0x2FFFFFFULL;
+    static constexpr u64 PairSize = 2 * sizeof(u64);
+    static constexpr u32 MaxPairs = 16;
+
+    num_pairs = std::min(num_pairs, MaxPairs);
+    const u32 size = num_pairs * static_cast<u32>(PairSize);
+    const u64 num_segments = occlusion_segments_begun - first_segment;
+    occlusion_stats.segments += num_segments;
+    const bool counted = num_segments <= num_pairs;
+    if (!counted) {
+        ++occlusion_stats.too_many_segments;
+    }
+
+    // Written by the GPU in order with the game's commands, so the game sees them wherever it
+    // reads them from, the GPU included.
+    texture_cache.InvalidateMemoryFromGPU(address, size);
+    const auto [buffer, offset] = buffer_cache.ObtainBuffer(address, size, true);
+    std::array<u64, MaxPairs * 2> counters;
+    counters.fill(CounterValid);
+    if (!counted) {
+        counters[1] |= AllVisibleSamples;
+    }
+    runtime.UpdateBuffer(buffer, offset,
+                         std::span{reinterpret_cast<const u8*>(counters.data()), size});
+    if (!counted) {
+        return;
+    }
+    // The samples of each segment go to the low half of the end counter of a pair of its own, the
+    // game adding up what each pair counted.
+    for (u64 segment = 0; segment < num_segments;) {
+        const u32 query = static_cast<u32>((first_segment + segment) % NumOcclusionQueries);
+        const u32 count =
+            static_cast<u32>(std::min<u64>(num_segments - segment, NumOcclusionQueries - query));
+        runtime.CopyQueryResults(*occlusion_pool, query, count, buffer,
+                                 offset + segment * PairSize + sizeof(u64), PairSize);
+        segment += count;
+    }
+}
+
+void Rasterizer::OnGuestFlip(VAddr shown_address) {
+    if (trace_state == TraceState::Armed) {
+        trace_state = TraceState::Tracing;
+        trace_index = 0;
+        trace_textures.clear();
+        LOG_INFO(Render_Vulkan, "Trace: frame begins, after showing {:#x}", shown_address);
+        return;
+    }
+    if (trace_state == TraceState::Tracing) {
+        trace_state = TraceState::Idle;
+        LOG_INFO(Render_Vulkan, "Trace: frame ends after {} commands, showing {:#x}", trace_index,
+                 shown_address);
+        return;
+    }
+    // Looked for twice a second.
+    if (++trace_poll % 30 != 0) {
+        return;
+    }
+    std::error_code ec;
+    if (std::filesystem::remove(Common::FS::GetUserPath(Common::FS::PathType::UserDir) /
+                                    "trace_frame",
+                                ec)) {
+        LOG_INFO(Render_Vulkan, "Trace: armed, the next frame is traced");
+        trace_state = TraceState::Armed;
+    }
+}
+
+void Rasterizer::TraceCommand(std::string_view kind, const Pipeline* pipeline, bool draws) {
+    const auto& regs = liverpool->regs;
+    std::string line = fmt::format("Trace {} {}:", trace_index++, kind);
+    auto out = std::back_inserter(line);
+    if (pipeline) {
+        const auto stages = pipeline->GetStages();
+        for (u32 i = 0; i < stages.size(); ++i) {
+            if (stages[i]) {
+                fmt::format_to(out, " s{}={:016x}", i, stages[i]->pgm_hash);
+            }
+        }
+    }
+    if (draws) {
+        const AmdGpu::ColorControl::OperationMode mode = regs.color_control.mode;
+        fmt::format_to(out, " n{} cc={} aa={}/{}", regs.num_indices, magic_enum::enum_name(mode),
+                       u32{regs.aa_config.msaa_num_samples},
+                       u32{regs.aa_config.msaa_exposed_samples});
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            const auto& col_buf = regs.color_buffers[cb];
+            const u32 mask = regs.color_target_mask.GetMask(cb);
+            if (!col_buf || !mask) {
+                continue;
+            }
+            fmt::format_to(out, " | cb{} {:#x} {}x{} {}/{} frag{} samp{} wm{:x} blend{}{}{}", cb,
+                           col_buf.Address(), col_buf.Pitch(), col_buf.Height(),
+                           magic_enum::enum_name(col_buf.GetDataFmt()),
+                           magic_enum::enum_name(col_buf.GetNumberFmt()), col_buf.NumSamples(),
+                           1u << col_buf.attrib.num_samples_log2, mask,
+                           u32{regs.blend_control[cb].enable}, col_buf.info.compression ? " cmask" : "",
+                           col_buf.info.fast_clear ? " fastclear" : "");
+        }
+        const auto& db = regs.depth_buffer;
+        if (db.DepthValid() || db.StencilValid()) {
+            const auto dc = regs.depth_control;
+            const auto sc = regs.stencil_control;
+            const auto& ref = regs.stencil_ref_front;
+            const AmdGpu::CompareFunc depth_func = dc.depth_func;
+            const AmdGpu::CompareFunc stencil_func = dc.stencil_ref_func;
+            const AmdGpu::StencilFunc fail = sc.stencil_fail_front;
+            const AmdGpu::StencilFunc zpass = sc.stencil_zpass_front;
+            const AmdGpu::StencilFunc zfail = sc.stencil_zfail_front;
+            fmt::format_to(out,
+                           " | db z={:#x} s={:#x} zfmt{} sfmt{} {}x{} x{} ztest{} zwrite{} {} "
+                           "stencil{} {} ref{:#x} mask{:#x} wmask{:#x} opval{:#x} {}/{}/{}",
+                           db.DepthAddress(), db.StencilAddress(), u32(db.z_info.format),
+                           u32(db.stencil_info.format), db.Pitch(), db.Height(), db.NumSamples(),
+                           u32{dc.depth_enable}, u32{dc.depth_write_enable},
+                           magic_enum::enum_name(depth_func), u32{dc.stencil_enable},
+                           magic_enum::enum_name(stencil_func), ref.stencil_test_val,
+                           ref.stencil_mask, ref.stencil_write_mask, ref.stencil_op_val,
+                           magic_enum::enum_name(fail), magic_enum::enum_name(zpass),
+                           magic_enum::enum_name(zfail));
+        }
+    }
+    if (!trace_textures.empty()) {
+        fmt::format_to(out, " | tex{}", trace_textures);
+        trace_textures.clear();
+    }
+    LOG_INFO(Render_Vulkan, "{}", line);
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
@@ -1191,6 +1458,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         bool is_storage = image_binding.type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
             image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            if (IsTracing()) {
+                trace_textures += " [-]";
+            }
         } else {
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
@@ -1202,6 +1472,15 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 image_binding.view_info = desc.view_info;
                 image_binding.type = desc.type;
                 is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+            }
+
+            bool copied = false;
+            if (copy_feedback_reads && !is_storage) {
+                const auto& sampled = texture_cache.GetImage(image_id);
+                if (sampled.binding.is_target && !sampled.info.props.is_depth) {
+                    image_id = texture_cache.CopyForFeedback(image_id);
+                    copied = true;
+                }
             }
 
             bound_images.emplace_back(image_id);
@@ -1246,6 +1525,14 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
 
             image_infos.emplace_back(VK_NULL_HANDLE, *image_view.image_view,
                                      image.backing->state.layout);
+            if (IsTracing()) {
+                fmt::format_to(std::back_inserter(trace_textures), " [{:#x} {}x{}x{} {} x{}{}{}{}]",
+                               image.info.guest_address, image.info.size.width,
+                               image.info.size.height, image.info.size.depth,
+                               vk::to_string(image.info.pixel_format), image.info.num_samples,
+                               is_storage ? " rw" : "", image.info.props.is_depth ? " depth" : "",
+                               copied ? " copy" : "");
+            }
         }
     }
 

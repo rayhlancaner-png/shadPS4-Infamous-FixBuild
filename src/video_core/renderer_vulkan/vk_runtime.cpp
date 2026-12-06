@@ -228,6 +228,37 @@ void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
                  vk::AccessFlagBits2::eTransferWrite);
 }
 
+void Runtime::UpdateBuffer(const VideoCore::Buffer* dst, u64 offset, std::span<const u8> data) {
+    scheduler.EndRendering();
+
+    if (IsBufferAccessed(dst, offset, data.size(), true)) {
+        FlushBarriers();
+    }
+
+    const auto cmdbuf = scheduler.CommandBuffer();
+    cmdbuf.updateBuffer(dst->Handle(), offset, data.size(), data.data());
+
+    AccessBuffer(dst, offset, data.size(), vk::PipelineStageFlagBits2::eCopy,
+                 vk::AccessFlagBits2::eTransferWrite);
+}
+
+void Runtime::CopyQueryResults(vk::QueryPool pool, u32 first_query, u32 num_queries,
+                               const VideoCore::Buffer* dst, u64 offset, u64 stride) {
+    scheduler.EndRendering();
+
+    const u64 size = (num_queries - 1) * stride + sizeof(u32);
+    if (IsBufferAccessed(dst, offset, size, true)) {
+        FlushBarriers();
+    }
+
+    const auto cmdbuf = scheduler.CommandBuffer();
+    cmdbuf.copyQueryPoolResults(pool, first_query, num_queries, dst->Handle(), offset, stride,
+                                vk::QueryResultFlagBits::eWait);
+
+    AccessBuffer(dst, offset, size, vk::PipelineStageFlagBits2::eCopy,
+                 vk::AccessFlagBits2::eTransferWrite);
+}
+
 bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
                       std::optional<VideoCore::SubresourceRange> subres_range) {
