@@ -562,6 +562,12 @@ public:
         Record([=](vk::CommandBuffer cmd) { cmd.setLineWidth(width); });
     }
 
+    /// The locations are kept as long as the program runs, so they are recorded by pointer.
+    void setSampleLocationsEXT(const vk::SampleLocationsInfoEXT& info) const {
+        const vk::SampleLocationsInfoEXT* const locations = &info;
+        Record([=](vk::CommandBuffer cmd) { cmd.setSampleLocationsEXT(*locations); });
+    }
+
     void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects) const {
         Record([=](vk::CommandBuffer cmd) { cmd.setAttachmentFeedbackLoopEnableEXT(aspects); });
     }

@@ -8,9 +8,29 @@
 
 namespace Shader::Backend::SPIRV {
 
+/// Writes what the PS4 Pro hardware writes to the ID buffer for the sample: the object ID of the
+/// draw in bits 17 to 30 and the ID of the primitive in the draw in bits 0 to 16.
+static void EmitIdBufferWrite(EmitContext& ctx) {
+    const Id type{ctx.U32[1]};
+    const Id object_ptr{ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::PushConstant, type),
+                                          ctx.push_data_block,
+                                          ctx.ConstU32(PushData::IdBufferObjectIndex))};
+    const Id object{ctx.OpBitwiseAnd(type, ctx.OpLoad(type, object_ptr), ctx.ConstU32(0x3fffu))};
+    Id id{ctx.OpShiftLeftLogical(type, object, ctx.ConstU32(17u))};
+    if (Sirit::ValidId(ctx.primitive_id)) {
+        const Id primitive{
+            ctx.OpBitwiseAnd(type, ctx.OpLoad(type, ctx.primitive_id), ctx.ConstU32(0x1ffffu))};
+        id = ctx.OpBitwiseOr(type, id, primitive);
+    }
+    ctx.OpStore(ctx.frag_id_buffer, id);
+}
+
 void EmitPrologue(EmitContext& ctx) {
     if (ctx.hw_stage == HwStage::Fragment) {
         ctx.DefineAmdPerVertexAttribs();
+        if (Sirit::ValidId(ctx.frag_id_buffer)) {
+            EmitIdBufferWrite(ctx);
+        }
     }
     if (ctx.info.loads.Get(IR::Attribute::WorkgroupIndex)) {
         ctx.DefineWorkgroupIndex();

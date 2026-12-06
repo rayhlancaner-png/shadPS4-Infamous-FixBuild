@@ -128,6 +128,12 @@ public:
 private:
     void PrepareRenderState(const GraphicsPipeline* pipeline);
     RenderState BeginRendering(const GraphicsPipeline* pipeline);
+
+    /// Returns where the guest places the samples of the draw's pixels, if the pipeline sets them.
+    const vk::SampleLocationsInfoEXT* GuestSampleLocations(const GraphicsPipeline* pipeline);
+
+    /// Sets what the draw writes to the PS4 Pro ID buffer, if it writes it.
+    void SetIdBufferObject(const GraphicsPipeline* pipeline);
     void Resolve();
     void DepthStencilCopy(bool is_depth, bool is_stencil);
     void EliminateFastClear();
@@ -269,6 +275,11 @@ private:
     RenderTargetInputs last_render_target_inputs{};
 
     bool attachment_feedback_loop{};
+    /// The sample locations of the draw being recorded, if its pipeline sets them.
+    const vk::SampleLocationsInfoEXT* sample_locations{};
+    bool warned_sample_location_grid{};
+    /// The object ID the last draw writing the ID buffer got. It counts the draws of a frame.
+    u32 id_buffer_object{};
     bool needs_barrier{};
     /// Whether the draw being made reads memory in ways no accesses are kept for.
     bool untracked_access{};

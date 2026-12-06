@@ -327,6 +327,30 @@ bool Instance::CreateDevice() {
                 .coverageReductionMode;
         LOG_INFO(Render_Vulkan, "- coverageReductionMode: {}", nv_coverage_reduction_mode);
     }
+    // GCN places each sample of a pixel where PA_SC_AA_SAMPLE_LOCS says, which can differ for
+    // each pixel of a 2x2 quad. PS4 Pro checkerboard rendering moves its samples so, every row
+    // and every frame.
+    sample_locations = add_extension(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+    if (sample_locations) {
+        const auto locations_chain = physical_device.getProperties2<
+            vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSampleLocationsPropertiesEXT>();
+        sample_locations_properties =
+            locations_chain.get<vk::PhysicalDeviceSampleLocationsPropertiesEXT>();
+        std::string grids;
+        for (u32 i = 0; i < sample_location_grids.size(); ++i) {
+            const auto samples = static_cast<vk::SampleCountFlagBits>(1u << i);
+            if (!(sample_locations_properties.sampleLocationSampleCounts & samples)) {
+                continue;
+            }
+            sample_location_grids[i] =
+                physical_device.getMultisamplePropertiesEXT(samples).maxSampleLocationGridSize;
+            grids += fmt::format(" {}x:{}x{}", 1u << i, sample_location_grids[i].width,
+                                 sample_location_grids[i].height);
+        }
+        LOG_INFO(Render_Vulkan, "- sampleLocations: counts {:#x}, sub-pixel bits {}, grids{}",
+                 static_cast<u32>(sample_locations_properties.sampleLocationSampleCounts),
+                 sample_locations_properties.sampleLocationSubPixelBits, grids);
+    }
     shader_atomic_float = add_extension(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
     shader_atomic_float2 = add_extension(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME);
     if (shader_atomic_float2) {

@@ -365,6 +365,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         runtime.FlushBarriers();
     }
 
+    SetIdBufferObject(pipeline);
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
     BeginOcclusionSegment();
@@ -376,6 +377,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
     const auto cmdbuf = scheduler.CommandBuffer();
     scheduler.GetDynamicState().BindGraphicsPipeline(cmdbuf, pipeline->Handle());
+    if (sample_locations) {
+        cmdbuf.setSampleLocationsEXT(*sample_locations);
+    }
 
     scheduler.MarkDispatch(Scheduler::DispatchMark::Start);
     if (is_indexed) {
@@ -453,6 +457,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         runtime.FlushBarriers();
     }
 
+    SetIdBufferObject(pipeline);
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
     BeginOcclusionSegment();
@@ -460,6 +465,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
     const auto cmdbuf = scheduler.CommandBuffer();
     scheduler.GetDynamicState().BindGraphicsPipeline(cmdbuf, pipeline->Handle());
+    if (sample_locations) {
+        cmdbuf.setSampleLocationsEXT(*sample_locations);
+    }
 
     if (is_indexed) {
         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
@@ -816,6 +824,9 @@ void Rasterizer::WriteOcclusionCounters(VAddr address, u32 num_pairs, u64 first_
 }
 
 void Rasterizer::OnGuestFlip(VAddr shown_address) {
+    // The draws of each frame get their object IDs from the start, so an object drawn in the
+    // same place of a frame keeps its ID.
+    id_buffer_object = 0;
     if (trace_state == TraceState::Armed) {
         trace_state = TraceState::Tracing;
         trace_index = 0;
@@ -1582,8 +1593,139 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     }
 }
 
+void Rasterizer::SetIdBufferObject(const GraphicsPipeline* pipeline) {
+    if (!pipeline->GetGraphicsKey().id_buffer) {
+        return;
+    }
+    // The object ID has 14 bits. The hardware counts the draws writing the ID buffer, and the
+    // count starts at 1 so no draw gets the ID of a cleared buffer.
+    id_buffer_object = id_buffer_object % 0x3fffu + 1;
+    push_data.id_buffer_object = id_buffer_object;
+}
+
+/// Where the Vulkan standard sample locations put the samples, for draws that set no others.
+static vk::SampleLocationEXT StandardSampleLocation(u32 num_samples, u32 sample) {
+    static constexpr std::array<vk::SampleLocationEXT, 2> Locations2{{
+        {0.75f, 0.75f},
+        {0.25f, 0.25f},
+    }};
+    static constexpr std::array<vk::SampleLocationEXT, 4> Locations4{{
+        {0.375f, 0.125f},
+        {0.875f, 0.375f},
+        {0.125f, 0.625f},
+        {0.625f, 0.875f},
+    }};
+    static constexpr std::array<vk::SampleLocationEXT, 8> Locations8{{
+        {0.5625f, 0.3125f},
+        {0.4375f, 0.6875f},
+        {0.8125f, 0.5625f},
+        {0.3125f, 0.1875f},
+        {0.1875f, 0.8125f},
+        {0.0625f, 0.4375f},
+        {0.6875f, 0.9375f},
+        {0.9375f, 0.0625f},
+    }};
+    static constexpr std::array<vk::SampleLocationEXT, 16> Locations16{{
+        {0.5625f, 0.5625f},
+        {0.4375f, 0.3125f},
+        {0.3125f, 0.625f},
+        {0.75f, 0.4375f},
+        {0.1875f, 0.375f},
+        {0.625f, 0.8125f},
+        {0.8125f, 0.6875f},
+        {0.6875f, 0.1875f},
+        {0.375f, 0.875f},
+        {0.5f, 0.0625f},
+        {0.25f, 0.125f},
+        {0.125f, 0.75f},
+        {0.0f, 0.5f},
+        {0.9375f, 0.25f},
+        {0.875f, 0.9375f},
+        {0.0625f, 0.0f},
+    }};
+    switch (num_samples) {
+    case 2:
+        return Locations2[sample];
+    case 4:
+        return Locations4[sample];
+    case 8:
+        return Locations8[sample];
+    case 16:
+        return Locations16[sample];
+    default:
+        return {0.5f, 0.5f};
+    }
+}
+
+const vk::SampleLocationsInfoEXT* Rasterizer::GuestSampleLocations(
+    const GraphicsPipeline* pipeline) {
+    if (!pipeline->UsesSampleLocations()) {
+        return nullptr;
+    }
+    const auto samples = pipeline->RasterSamples();
+    const u32 num_samples = static_cast<u32>(samples);
+    const auto& regs = liverpool->regs;
+
+    // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 to _3, then the same for pixels X1Y0, X0Y1 and X1Y1 of
+    // each 2x2 quad. Each register holds four samples, from the low byte: a signed 4-bit X, then
+    // Y, in sixteenths of a pixel from its center.
+    constexpr u32 SampleLocsReg = 0xA2FE;
+    const auto guest_location = [&](u32 quad_pixel, u32 sample) -> std::pair<s32, s32> {
+        const u32 bits = regs.reg_array[SampleLocsReg + quad_pixel * 4 + sample / 4] >>
+                             (sample % 4 * 8) &
+                         0xffu;
+        return {static_cast<s32>(bits << 28) >> 28, static_cast<s32>(bits >> 4 << 28) >> 28};
+    };
+    bool any_set = false;
+    for (u32 quad_pixel = 0; quad_pixel < 4; ++quad_pixel) {
+        for (u32 sample = 0; sample < num_samples; ++sample) {
+            any_set |= guest_location(quad_pixel, sample) != std::pair<s32, s32>{};
+        }
+    }
+
+    // The locations can differ for each pixel of a 2x2 quad, as on GCN, where the device allows
+    // a grid that large.
+    const vk::Extent2D max_grid = instance.GetSampleLocationGridSize(num_samples);
+    const vk::Extent2D grid = {max_grid.width % 2 == 0 ? 2u : 1u,
+                               max_grid.height % 2 == 0 ? 2u : 1u};
+    const auto range = instance.GetSampleLocationCoordinateRange();
+    std::array<vk::SampleLocationEXT, VideoCore::Image::MaxSampleLocations> locations;
+    bool fits_grid = true;
+    for (u32 y = 0; y < grid.height; ++y) {
+        for (u32 x = 0; x < grid.width; ++x) {
+            for (u32 sample = 0; sample < num_samples; ++sample) {
+                auto& location = locations[(x + y * grid.width) * num_samples + sample];
+                if (!any_set) {
+                    // Nothing set them, so the emulated driver's defaults hold.
+                    location = StandardSampleLocation(num_samples, sample);
+                    continue;
+                }
+                const auto [dx, dy] = guest_location(x + y * 2, sample);
+                location.x = std::clamp(0.5f + dx / 16.f, range[0], range[1]);
+                location.y = std::clamp(0.5f + dy / 16.f, range[0], range[1]);
+                if (grid.width == 1) {
+                    fits_grid &= guest_location(1 + y * 2, sample) == std::pair{dx, dy};
+                }
+                if (grid.height == 1) {
+                    fits_grid &= guest_location(x + 2, sample) == std::pair{dx, dy};
+                }
+            }
+        }
+    }
+    if (!fits_grid && !std::exchange(warned_sample_location_grid, true)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Sample locations of {} samples differ in a 2x2 quad, but the device only "
+                    "allows a {}x{} grid of them",
+                    num_samples, max_grid.width, max_grid.height);
+    }
+    return VideoCore::Image::InternSampleLocations(
+        samples, grid,
+        std::span{locations.data(), static_cast<size_t>(grid.width * grid.height * num_samples)});
+}
+
 RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     attachment_feedback_loop = false;
+    sample_locations = GuestSampleLocations(pipeline);
     const auto& regs = liverpool->regs;
     const auto& key = pipeline->GetGraphicsKey();
     RenderState state;
@@ -1683,6 +1825,15 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                                          vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                                              vk::AccessFlagBits2::eDepthStencilAttachmentRead,
                                          desc.view_info.range);
+        // From here its depth is kept for the locations the draw places its samples at. The
+        // transition before took the ones it was drawn with before.
+        if (image.sample_locations_compatible) {
+            image.sample_locations =
+                sample_locations && sample_locations->sampleLocationsPerPixel ==
+                                        static_cast<vk::SampleCountFlagBits>(image.info.num_samples)
+                    ? sample_locations
+                    : nullptr;
+        }
 
         state.width = std::min<u32>(state.width, image.info.size.width);
         state.height = std::min<u32>(state.height, image.info.size.height);

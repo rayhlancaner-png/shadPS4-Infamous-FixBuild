@@ -9,6 +9,7 @@
 
 #include "common/hash.h"
 #include "common/io_file.h"
+#include "core/libraries/kernel/process.h"
 #include "common/path_util.h"
 #include "common/perf_profiler.h"
 #include "core/debug_state.h"
@@ -254,6 +255,13 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
               !regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Local))) ||
              lowers_user_clip_planes) &&
             profile.needs_clip_distance_emulation;
+        // A host geometry shader doesn't pass the primitive ID on, so the ID buffer gets the
+        // object ID alone there.
+        info.hw.fs.id_buffer =
+            !graphics_key.id_buffer ? Shader::IdBufferMode::None
+            : regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Geometry))
+                ? Shader::IdBufferMode::Object
+                : Shader::IdBufferMode::ObjectAndPrimitive;
         break;
     }
     case HwStage::Compute: {
@@ -506,6 +514,26 @@ bool PipelineCache::RefreshGraphicsKey() {
             bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
     }
 
+    // The PS4 Pro writes its ID buffer, a 32-bit unsigned integer target in color buffer 7, for
+    // the draws register 0xA20D sets bit 1 for. Only the Neo has that register. inFAMOUS Second
+    // Son sets it for exactly the draws of its checkerboard G-buffer that enable color buffer 7,
+    // which their shaders don't export to. Its checkerboard resolve compares the IDs of samples
+    // to tell edges of objects and primitives apart.
+    constexpr u32 IdBufferEnableReg = 0xA20D;
+    constexpr u32 IdBufferTarget = 7;
+    const auto& cb0_blend = regs.blend_control[0];
+    const bool dual_source_blending =
+        cb0_blend.enable && (LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.color_src_factor) ||
+                             LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.color_dst_factor) ||
+                             (cb0_blend.separate_alpha_blend &&
+                              (LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.alpha_src_factor) ||
+                               LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.alpha_dst_factor))));
+    const auto& id_buffer = key.color_buffers[IdBufferTarget];
+    key.id_buffer = Libraries::Kernel::sceKernelIsNeoMode() && !skip_cb_binding &&
+                    !dual_source_blending && (regs.reg_array[IdBufferEnableReg] & 2u) != 0 &&
+                    id_buffer.data_format == AmdGpu::DataFormat::Format32 &&
+                    id_buffer.num_format == AmdGpu::NumberFormat::Uint;
+
     // Compile and bind shader stages
     if (!RefreshGraphicsStages()) {
         return false;
@@ -525,8 +553,9 @@ bool PipelineCache::RefreshGraphicsKey() {
             continue;
         }
 
-        // Fill color blending information
-        if (regs.blend_control[cb].enable && !col_buf.info.blend_bypass) {
+        // Fill color blending information. The ID buffer is written as it is.
+        if (regs.blend_control[cb].enable && !col_buf.info.blend_bypass &&
+            !(key.id_buffer && cb == IdBufferTarget)) {
             key.blend_controls[cb] = regs.blend_control[cb];
         }
 
@@ -589,6 +618,13 @@ bool PipelineCache::RefreshGraphicsStages() {
 
     const auto* fs_info = infos[static_cast<u32>(SwStage::Fragment)];
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
+    // The ID buffer is written by the fragment shader here, next to what it exports.
+    constexpr u32 IdBufferTargetBit = 1u << 7;
+    if (key.id_buffer && fs_info && (key.mrt_mask & IdBufferTargetBit) == 0) {
+        key.mrt_mask |= IdBufferTargetBit;
+    } else {
+        key.id_buffer = false;
+    }
     key.num_color_attachments = std::bit_width(key.mrt_mask);
 
     switch (regs.stage_enable.raw) {

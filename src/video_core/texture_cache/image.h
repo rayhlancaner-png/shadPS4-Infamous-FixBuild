@@ -5,6 +5,7 @@
 
 #include <mutex>
 #include <optional>
+#include <span>
 
 #include "common/enum.h"
 #include "common/incremental_id.h"
@@ -122,7 +123,19 @@ struct Image : public Common::LRUNode<> {
                      vk::PipelineStageFlags2 dst_stage,
                      std::optional<SubresourceRange> subres_range = {});
 
+    /// The most sample locations a set of them holds: 16 samples for each pixel of a 2x2 quad.
+    static constexpr u32 MaxSampleLocations = 64;
+
+    /// Returns a set of sample locations equal to these that lives as long as the program, for
+    /// barriers and draws to point at.
+    static const vk::SampleLocationsInfoEXT* InternSampleLocations(
+        vk::SampleCountFlagBits samples, vk::Extent2D grid,
+        std::span<const vk::SampleLocationEXT> locations);
+
 private:
+    const vk::SampleLocationsInfoEXT* LayoutTransitionSampleLocations(
+        vk::ImageLayout old_layout, vk::ImageLayout new_layout) const;
+
     void TransitionStates(Barriers& out_barriers, vk::ImageLayout dst_layout,
                           vk::AccessFlags2 dst_mask, vk::PipelineStageFlags2 dst_stage,
                           std::optional<SubresourceRange> subres_range);
@@ -139,6 +152,10 @@ public:
     VAddr track_addr_end = 0;
     ImageId depth_id{};
     u64 depth_uid{};
+    /// True if the depth image can be drawn to with custom sample locations.
+    bool sample_locations_compatible{};
+    /// The sample locations the depth image was last drawn to with, if they were custom.
+    const vk::SampleLocationsInfoEXT* sample_locations{};
 
     vk::ImageUsageFlags usage_flags;
     vk::FormatFeatureFlags2 format_features;

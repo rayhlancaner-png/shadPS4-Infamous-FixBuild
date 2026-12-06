@@ -76,8 +76,7 @@ GraphicsPipeline::GraphicsPipeline(
     if (!preloading) {
         const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
         sdata.multisampling = {
-            .rasterizationSamples = LiverpoolToVK::NumSamples(
-                key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
+            .rasterizationSamples = RasterSamples(),
             .sampleShadingEnable =
                 fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
         };
@@ -131,6 +130,15 @@ GraphicsPipeline::GraphicsPipeline(
     } else {
         Compile(inputs);
     }
+}
+
+vk::SampleCountFlagBits GraphicsPipeline::RasterSamples() const {
+    return LiverpoolToVK::NumSamples(key.num_samples, instance.GetColorSampleCounts() &
+                                                          instance.GetDepthSampleCounts());
+}
+
+bool GraphicsPipeline::UsesSampleLocations() const {
+    return instance.IsSampleLocationsSupported(static_cast<u32>(RasterSamples()));
 }
 
 void GraphicsPipeline::Compile(const CompileInputs& inputs) {
@@ -219,6 +227,11 @@ void GraphicsPipeline::Compile(const CompileInputs& inputs) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
     } else if (!sdata.vertex_bindings.empty()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
+    }
+    // Multisampled draws place their samples where the guest registers say, set for each draw.
+    const bool uses_sample_locations = UsesSampleLocations();
+    if (uses_sample_locations) {
+        dynamic_states.push_back(vk::DynamicState::eSampleLocationsEXT);
     }
 
     const vk::PipelineDynamicStateCreateInfo dynamic_info = {
@@ -378,6 +391,19 @@ void GraphicsPipeline::Compile(const CompileInputs& inputs) {
                         static_cast<u32>(fewest_color_samples),
                         static_cast<u32>(depth_samples));
         }
+    }
+
+    // The locations themselves are dynamic state, so the ones given here are not used.
+    const vk::PipelineSampleLocationsStateCreateInfoEXT sample_locations_state = {
+        .pNext = multisampling.pNext,
+        .sampleLocationsEnable = true,
+        .sampleLocationsInfo{
+            .sampleLocationsPerPixel = raster_samples,
+            .sampleLocationGridSize = {1, 1},
+        },
+    };
+    if (uses_sample_locations) {
+        multisampling.pNext = &sample_locations_state;
     }
 
     std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments;
