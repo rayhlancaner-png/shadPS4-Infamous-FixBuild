@@ -5,6 +5,7 @@
 
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -259,6 +260,20 @@ public:
     bool IsMixedAnySamplesSupported() const {
         return amd_mixed_attachment_samples;
     }
+
+    /// Returns true if VK_NV_coverage_reduction_mode is supported, so pipelines can choose how
+    /// rasterization samples map to color attachments with fewer samples
+    bool IsCoverageReductionModeSupported() const {
+        return nv_coverage_reduction_mode;
+    }
+
+    /// Returns true if the device reports this coverage reduction mode, rasterization sample
+    /// count, and color and depth/stencil attachment sample counts as a supported combination.
+    /// Empty depth samples mean there is no depth/stencil attachment.
+    bool IsMixedSamplesCombinationSupported(vk::CoverageReductionModeNV mode,
+                                            vk::SampleCountFlagBits raster_samples,
+                                            vk::SampleCountFlagBits color_samples,
+                                            vk::SampleCountFlags depth_samples) const;
 
     /// Returns true when geometry shaders are supported by the device
     bool IsGeometryStageSupported() const {
@@ -535,6 +550,8 @@ private:
     bool amd_shader_trinary_minmax{};
     bool nv_framebuffer_mixed_samples{};
     bool amd_mixed_attachment_samples{};
+    bool nv_coverage_reduction_mode{};
+    std::vector<vk::FramebufferMixedSamplesCombinationNV> mixed_samples_combinations;
     bool shader_atomic_float{};
     bool shader_atomic_float2{};
     bool workgroup_memory_explicit_layout{};

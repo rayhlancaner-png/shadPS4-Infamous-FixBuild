@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -313,6 +314,19 @@ bool Instance::CreateDevice() {
     amd_shader_trinary_minmax = add_extension(VK_AMD_SHADER_TRINARY_MINMAX_EXTENSION_NAME);
     nv_framebuffer_mixed_samples = add_extension(VK_NV_FRAMEBUFFER_MIXED_SAMPLES_EXTENSION_NAME);
     amd_mixed_attachment_samples = add_extension(VK_AMD_MIXED_ATTACHMENT_SAMPLES_EXTENSION_NAME);
+    // Color targets with fewer samples than the depth buffer, as PS4 Pro checkerboard rendering
+    // has, are rendered on GCN with each color sample covered by the raster sample of the same
+    // index. That is the truncate coverage reduction mode here, and the only one in which sample
+    // shading may run with such targets.
+    if (nv_framebuffer_mixed_samples &&
+        add_extension(VK_NV_COVERAGE_REDUCTION_MODE_EXTENSION_NAME)) {
+        const auto coverage_chain = physical_device.getFeatures2<
+            vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceCoverageReductionModeFeaturesNV>();
+        nv_coverage_reduction_mode =
+            coverage_chain.get<vk::PhysicalDeviceCoverageReductionModeFeaturesNV>()
+                .coverageReductionMode;
+        LOG_INFO(Render_Vulkan, "- coverageReductionMode: {}", nv_coverage_reduction_mode);
+    }
     shader_atomic_float = add_extension(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
     shader_atomic_float2 = add_extension(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME);
     if (shader_atomic_float2) {
@@ -554,7 +568,13 @@ bool Instance::CreateDevice() {
         vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT{
             .pageableDeviceLocalMemory = true,
         },
+        vk::PhysicalDeviceCoverageReductionModeFeaturesNV{
+            .coverageReductionMode = true,
+        },
     };
+    if (!nv_coverage_reduction_mode) {
+        device_chain.unlink<vk::PhysicalDeviceCoverageReductionModeFeaturesNV>();
+    }
 
     if (!custom_border_color) {
         device_chain.unlink<vk::PhysicalDeviceCustomBorderColorFeaturesEXT>();
@@ -626,6 +646,28 @@ bool Instance::CreateDevice() {
     }
     LOG_INFO(Render_Vulkan, "Queues in the graphics family: {}, second queue for compute rings: {}",
              family_properties[queue_family_index].queueCount, second_queue);
+
+    if (nv_coverage_reduction_mode) {
+        auto [combinations_result, combinations] =
+            physical_device.getSupportedFramebufferMixedSamplesCombinationsNV();
+        if (combinations_result == vk::Result::eSuccess) {
+            mixed_samples_combinations = std::move(combinations);
+        } else {
+            LOG_WARNING(Render_Vulkan, "Could not query mixed samples combinations: {}",
+                        vk::to_string(combinations_result));
+        }
+        std::string truncate_list;
+        for (const auto& combination : mixed_samples_combinations) {
+            if (combination.coverageReductionMode == vk::CoverageReductionModeNV::eTruncate) {
+                truncate_list += fmt::format(
+                    " r{}/c{:#x}/d{:#x}", static_cast<u32>(combination.rasterizationSamples),
+                    static_cast<u32>(combination.colorSamples),
+                    static_cast<u32>(combination.depthStencilSamples));
+            }
+        }
+        LOG_INFO(Render_Vulkan, "Mixed samples combinations: {}, with truncate coverage:{}",
+                 mixed_samples_combinations.size(), truncate_list);
+    }
 
     if (calibrated_timestamps) {
         const auto [time_domains_result, time_domains] =
@@ -866,6 +908,19 @@ vk::Format Instance::GetSupportedFormat(const vk::Format format,
         }
     }
     return format;
+}
+
+bool Instance::IsMixedSamplesCombinationSupported(vk::CoverageReductionModeNV mode,
+                                                  vk::SampleCountFlagBits raster_samples,
+                                                  vk::SampleCountFlagBits color_samples,
+                                                  vk::SampleCountFlags depth_samples) const {
+    return std::ranges::any_of(mixed_samples_combinations, [&](const auto& combination) {
+        return combination.coverageReductionMode == mode &&
+               combination.rasterizationSamples == raster_samples &&
+               (combination.colorSamples & color_samples) &&
+               (depth_samples ? bool(combination.depthStencilSamples & depth_samples)
+                              : !combination.depthStencilSamples);
+    });
 }
 
 } // namespace Vulkan

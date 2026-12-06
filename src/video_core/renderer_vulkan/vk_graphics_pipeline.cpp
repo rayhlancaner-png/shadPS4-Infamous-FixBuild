@@ -336,6 +336,50 @@ void GraphicsPipeline::Compile(const CompileInputs& inputs) {
                                        : vk::Format::eUndefined,
     };
 
+    // Color targets with fewer samples than are rasterized, like the single sampled G-buffer of
+    // PS4 Pro checkerboard rendering next to its 2x depth buffer, are covered on GCN by the raster
+    // sample of the same index, which is truncate coverage reduction. NVIDIA otherwise merges the
+    // coverage of all raster samples, and doesn't allow sample shading with that: the G-buffer
+    // pass of inFAMOUS Second Son in Pro mode, which shades per sample, lost the device.
+    // The serialized multisample state keeps no pNext, so the chain is only made here.
+    vk::PipelineMultisampleStateCreateInfo multisampling = sdata.multisampling;
+    multisampling.pNext = nullptr;
+    const vk::PipelineCoverageReductionStateCreateInfoNV coverage_reduction = {
+        .coverageReductionMode = vk::CoverageReductionModeNV::eTruncate,
+    };
+    const vk::SampleCountFlagBits raster_samples = multisampling.rasterizationSamples;
+    vk::SampleCountFlagBits fewest_color_samples = raster_samples;
+    for (u32 i = 0; i < key.num_color_attachments; ++i) {
+        if (key.color_samples[i] != 0 && color_samples[i] < fewest_color_samples) {
+            fewest_color_samples = color_samples[i];
+        }
+    }
+    if (instance.IsCoverageReductionModeSupported() && fewest_color_samples < raster_samples) {
+        const bool has_depth_stencil =
+            key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid ||
+            key.stencil_format != AmdGpu::DepthBuffer::StencilFormat::Invalid;
+        const vk::SampleCountFlags depth_samples =
+            has_depth_stencil ? vk::SampleCountFlags{mixed_samples.depthStencilAttachmentSamples}
+                              : vk::SampleCountFlags{};
+        if (instance.IsMixedSamplesCombinationSupported(vk::CoverageReductionModeNV::eTruncate,
+                                                        raster_samples, fewest_color_samples,
+                                                        depth_samples)) {
+            multisampling.pNext = &coverage_reduction;
+            LOG_INFO(Render_Vulkan,
+                     "Pipeline {} rasterizes {} samples for color targets of {}, covered as on "
+                     "GCN by the raster sample of the same index",
+                     inputs.debug_str, static_cast<u32>(raster_samples),
+                     static_cast<u32>(fewest_color_samples));
+        } else {
+            LOG_WARNING(Render_Vulkan,
+                        "Pipeline {} rasterizes {} samples for color targets of {} and a depth "
+                        "buffer of {}, which the device can't cover as GCN does",
+                        inputs.debug_str, static_cast<u32>(raster_samples),
+                        static_cast<u32>(fewest_color_samples),
+                        static_cast<u32>(depth_samples));
+        }
+    }
+
     std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments;
     for (u32 i = 0; i < key.num_color_attachments; i++) {
         const auto& control = key.blend_controls[i];
@@ -457,7 +501,7 @@ void GraphicsPipeline::Compile(const CompileInputs& inputs) {
         .pTessellationState = &tessellation_state,
         .pViewportState = &viewport_info,
         .pRasterizationState = &raster_chain.get(),
-        .pMultisampleState = &sdata.multisampling,
+        .pMultisampleState = &multisampling,
         .pDepthStencilState =
             !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
         .pColorBlendState = &color_blending,
