@@ -452,6 +452,13 @@ private:
     TileManager tile_manager;
     absl::flat_hash_map<u64, SamplerId> samplers;
     absl::flat_hash_set<ImageId> download_images;
+    /// Copies of images to write back once the GPU made them, all after one wait.
+    struct SyncDownload {
+        Vulkan::StagingBufferRef download;
+        VAddr device_addr;
+        u32 size;
+    };
+    std::vector<SyncDownload> sync_downloads;
     u64 total_used_memory = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;

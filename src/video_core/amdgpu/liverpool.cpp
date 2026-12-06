@@ -232,6 +232,16 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
+bool Liverpool::TestWaitRegMem(const PM4CmdWaitRegMem& wait_reg_mem) {
+    if (wait_reg_mem.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory && rasterizer) {
+        u32 value;
+        if (rasterizer->ReadLabel(wait_reg_mem.Address<VAddr>(), value)) {
+            return wait_reg_mem.TestValue(value);
+        }
+    }
+    return wait_reg_mem.Test(regs.reg_array);
+}
+
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb) {
     FIBER_ENTER(dcb_task_name);
     ++sync_count;
@@ -814,7 +824,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 ++sync_count;
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
-                if (wait_reg_mem->Test(regs.reg_array)) {
+                const auto test = [&] { return TestWaitRegMem(*wait_reg_mem); };
+                if (test()) {
                     break;
                 }
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
@@ -832,7 +843,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     ++sync_count;
                     break;
                 }
-                while (!wait_reg_mem->Test(regs.reg_array)) {
+                while (!test()) {
                     YIELD_GFX();
                 }
                 ++sync_count;
@@ -1147,7 +1158,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             ++sync_count;
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
-            while (!wait_reg_mem->Test(regs.reg_array)) {
+            while (!TestWaitRegMem(*wait_reg_mem)) {
                 YIELD_ASC(vqid);
             }
             ++sync_count;

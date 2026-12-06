@@ -31,6 +31,8 @@ struct VideoOutPort;
 
 namespace AmdGpu {
 
+struct PM4CmdWaitRegMem;
+
 struct Liverpool {
     static constexpr u32 GfxQueueId = 0u;
     static constexpr u32 NumGfxRings = 1u;     // actually 2, but HP is reserved by system software
@@ -167,6 +169,9 @@ public:
 #endif
 
 private:
+    /// Tests the condition of a WAIT_REG_MEM, reading a label in memory the cheapest safe way.
+    bool TestWaitRegMem(const PM4CmdWaitRegMem& wait_reg_mem);
+
     /// Writes registers a packet sets, and changes the version if what they hold changes. Games
     /// set much the same state again for every draw.
     void SetContextRegs(u32 reg_addr, const u32* values, u32 num_regs) {

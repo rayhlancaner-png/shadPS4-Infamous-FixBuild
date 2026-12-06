@@ -106,6 +106,19 @@ void TextureCache::ProcessDownloadImages() {
         DownloadImageMemory(image_id, true);
     }
     download_images.clear();
+    if (sync_downloads.empty()) {
+        return;
+    }
+    // All images are copied first and waited for once. Waiting for each, about ten a frame
+    // at every fence, made the GPU thread wait for all GPU work as many times.
+    scheduler.Finish();
+    for (const auto& [download, device_addr, download_size] : sync_downloads) {
+        download.Invalidate();
+        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(device_addr),
+                                                  download.mapped, download_size);
+        buffer_cache.OnBackingWritten(device_addr, download_size);
+    }
+    sync_downloads.clear();
 }
 
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
@@ -135,11 +148,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     };
     runtime.DownloadImage(&image, download.buffer, std::span{&image_download, 1});
     if (sync) {
-        scheduler.Finish();
-        download.Invalidate();
-        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image.info.guest_address),
-                                                  download.mapped, download_size);
-        buffer_cache.OnBackingWritten(image.info.guest_address, download_size);
+        sync_downloads.push_back({download, image.info.guest_address, download_size});
     } else {
         scheduler.DeferPriorityOperation(
             [this, device_addr = image.info.guest_address, download, download_size] {

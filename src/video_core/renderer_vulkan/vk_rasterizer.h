@@ -78,6 +78,10 @@ public:
     /// Marks buffer memory a game thread is about to write as CPU modified ahead of it.
     void InvalidateBuffersAhead(VAddr addr, u64 size);
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
+
+    /// Reads a label the GPU waits on without copying back what the GPU wrote around it, if the
+    /// GPU wrote none of its bytes. Returns false if it has to be read the usual way.
+    bool ReadLabel(VAddr addr, u32& value);
     /// Notes memory written past its page protection, like fence values.
     void OnBackingWritten(VAddr addr, u64 size);
     bool IsMapped(VAddr addr, u64 size);

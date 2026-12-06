@@ -1997,6 +1997,18 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
     return true;
 }
 
+bool Rasterizer::ReadLabel(VAddr addr, u32& value) {
+    // Labels are written by the command processor or the game, into pages that often hold what
+    // shaders wrote too. Reading one through its protected page copied back half a megabyte
+    // after waiting for all GPU work, thousands of times a second in fights of inFAMOUS Second
+    // Son. The backing has the label's value whenever no shader wrote its bytes since.
+    if (!buffer_cache.IsBackingCurrent(addr, sizeof(value))) {
+        return false;
+    }
+    return Core::Memory::Instance()->TryReadBacking(std::bit_cast<const void*>(addr), &value,
+                                                    sizeof(value));
+}
+
 void Rasterizer::OnBackingWritten(VAddr addr, u64 size) {
     buffer_cache.OnBackingWritten(addr, size);
 }

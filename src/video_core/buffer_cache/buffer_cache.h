@@ -149,6 +149,10 @@ public:
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
 
+    /// Returns true if guest memory holds the latest data of these bytes: the GPU wrote none of
+    /// them since they were last copied back, and no copy back of them is under way.
+    [[nodiscard]] bool IsBackingCurrent(VAddr addr, u64 size) const;
+
     /// Synchronizes all buffers needed for DMA.
     void SynchronizeDmaBuffers();
 

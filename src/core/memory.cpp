@@ -221,6 +221,28 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
     return true;
 }
 
+bool MemoryManager::TryReadBacking(const void* address, void* data, u64 size) {
+    const VAddr virtual_addr = std::bit_cast<VAddr>(address);
+    std::shared_lock lk{mutex};
+    if (!IsValidMapping(virtual_addr, size)) {
+        return false;
+    }
+    const auto vma_it = FindVMA(virtual_addr);
+    const auto& vma = vma_it->second;
+    // Only a read within one physical area of one mapping, as labels are.
+    if (!HasPhysicalBacking(vma) || !vma.Contains(virtual_addr, size)) {
+        return false;
+    }
+    const u64 start_in_vma = virtual_addr - vma.base;
+    const auto phys_handle = std::prev(vma.phys_areas.upper_bound(start_in_vma));
+    const u64 start_in_area = start_in_vma - phys_handle->first;
+    if (start_in_area + size > phys_handle->second.size) {
+        return false;
+    }
+    std::memcpy(data, impl.BackingBase() + phys_handle->second.base + start_in_area, size);
+    return true;
+}
+
 PAddr MemoryManager::PoolExpand(PAddr search_start, PAddr search_end, u64 size, u64 alignment) {
     std::scoped_lock lk{mutex, unmap_mutex};
     alignment = alignment > 0 ? alignment : 64_KB;
