@@ -23,8 +23,11 @@
 
 namespace VideoCore {
 
-static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
-static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
+// Slot ids are 32-bit, and the slots are only reserved address space until used. An open world
+// game in PS4 Pro mode keeps over 60000 views alive after some 40 minutes, as tiled images the GPU
+// wrote can't be freed yet, so 65535 of them ended emulation.
+static constexpr u32 MAX_IMAGES = 1u << 18;
+static constexpr u32 MAX_IMAGE_VIEWS = 1u << 18;
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
 
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
