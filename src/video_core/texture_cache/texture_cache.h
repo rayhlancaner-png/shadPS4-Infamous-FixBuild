@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <boost/container/small_vector.hpp>
 #include <mutex>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
@@ -477,7 +478,17 @@ private:
     struct MetaDataInfo {
         MetaType type;
         s32 clear_mask = -1;
+        /// Images bound with this metadata surface. Several images, such as a depth buffer
+        /// recreated in another format, share one; it stays registered until the last is freed.
+        boost::container::small_vector<ImageId, 2> owners;
     };
+    /// Registers image_id as a user of the metadata surface at address, which keeps its clear
+    /// state if another image registered it already. An image moved to another address leaves
+    /// the old one.
+    void RegisterMeta(VAddr& image_address, VAddr address, MetaType type, s32 clear_mask,
+                      ImageId image_id);
+    /// Removes image_id from the users of the metadata surface at address.
+    void UnregisterMeta(VAddr address, ImageId image_id);
     absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
     std::vector<BindingLookup> binding_lookups;
     /// Changes whenever an image is added to or removed from the page table.

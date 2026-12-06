@@ -717,15 +717,13 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 
     // Register meta data for this color buffer
     if (desc.info.meta_info.cmask_addr) {
-        surface_metas.emplace(desc.info.meta_info.cmask_addr,
-                              MetaDataInfo{.type = MetaType::CMask});
-        image.info.meta_info.cmask_addr = desc.info.meta_info.cmask_addr;
+        RegisterMeta(image.info.meta_info.cmask_addr, desc.info.meta_info.cmask_addr,
+                     MetaType::CMask, -1, image_id);
     }
 
     if (desc.info.meta_info.fmask_addr) {
-        surface_metas.emplace(desc.info.meta_info.fmask_addr,
-                              MetaDataInfo{.type = MetaType::FMask});
-        image.info.meta_info.fmask_addr = desc.info.meta_info.fmask_addr;
+        RegisterMeta(image.info.meta_info.fmask_addr, desc.info.meta_info.fmask_addr,
+                     MetaType::FMask, -1, image_id);
     }
 
     return image.FindView(desc.view_info, false);
@@ -739,10 +737,8 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
 
     // Register meta data for this depth buffer
     if (desc.info.meta_info.htile_addr) {
-        surface_metas.emplace(desc.info.meta_info.htile_addr,
-                              MetaDataInfo{.type = MetaType::HTile,
-                                           .clear_mask = image.info.meta_info.htile_clear_mask});
-        image.info.meta_info.htile_addr = desc.info.meta_info.htile_addr;
+        RegisterMeta(image.info.meta_info.htile_addr, desc.info.meta_info.htile_addr,
+                     MetaType::HTile, image.info.meta_info.htile_clear_mask, image_id);
     }
 
     // If there is a stencil attachment, link depth and stencil.
@@ -1189,6 +1185,36 @@ bool TextureCache::ReleaseMemoryForAllocation() {
     return num_freed != 0;
 }
 
+void TextureCache::RegisterMeta(VAddr& image_address, VAddr address, MetaType type,
+                                s32 clear_mask, ImageId image_id) {
+    if (image_address != 0 && image_address != address) {
+        UnregisterMeta(image_address, image_id);
+    }
+    image_address = address;
+    auto [it, inserted] =
+        surface_metas.try_emplace(address, MetaDataInfo{.type = type, .clear_mask = clear_mask});
+    auto& owners = it->second.owners;
+    if (std::ranges::find(owners, image_id) == owners.end()) {
+        owners.push_back(image_id);
+    }
+}
+
+void TextureCache::UnregisterMeta(VAddr address, ImageId image_id) {
+    const auto it = surface_metas.find(address);
+    if (it == surface_metas.end()) {
+        return;
+    }
+    auto& owners = it->second.owners;
+    const auto owner = std::ranges::find(owners, image_id);
+    if (owner == owners.end()) {
+        return;
+    }
+    owners.erase(owner);
+    if (owners.empty()) {
+        surface_metas.erase(it);
+    }
+}
+
 void TextureCache::DeleteImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(image.IsUntracked(), "Image was not untracked");
@@ -1196,14 +1222,15 @@ void TextureCache::DeleteImage(ImageId image_id) {
 
     // Remove any registered meta areas.
     const auto& meta_info = image.info.meta_info;
+    // Another image can still use them, a depth buffer recreated in another format for one.
     if (meta_info.cmask_addr) {
-        surface_metas.erase(meta_info.cmask_addr);
+        UnregisterMeta(meta_info.cmask_addr, image_id);
     }
     if (meta_info.fmask_addr) {
-        surface_metas.erase(meta_info.fmask_addr);
+        UnregisterMeta(meta_info.fmask_addr, image_id);
     }
     if (meta_info.htile_addr) {
-        surface_metas.erase(meta_info.htile_addr);
+        UnregisterMeta(meta_info.htile_addr, image_id);
     }
 
     {
