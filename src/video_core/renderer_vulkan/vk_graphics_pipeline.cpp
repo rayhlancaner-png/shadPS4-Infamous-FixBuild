@@ -76,8 +76,7 @@ GraphicsPipeline::GraphicsPipeline(
     if (!preloading) {
         const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
         sdata.multisampling = {
-            .rasterizationSamples = LiverpoolToVK::NumSamples(
-                key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
+            .rasterizationSamples = RasterSamples(),
             .sampleShadingEnable =
                 fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
         };
@@ -131,6 +130,15 @@ GraphicsPipeline::GraphicsPipeline(
     } else {
         Compile(inputs);
     }
+}
+
+vk::SampleCountFlagBits GraphicsPipeline::RasterSamples() const {
+    return LiverpoolToVK::NumSamples(key.num_samples, instance.GetColorSampleCounts() &
+                                                          instance.GetDepthSampleCounts());
+}
+
+bool GraphicsPipeline::UsesSampleLocations() const {
+    return instance.IsSampleLocationsSupported(static_cast<u32>(RasterSamples()));
 }
 
 void GraphicsPipeline::Compile(const CompileInputs& inputs) {
@@ -219,6 +227,11 @@ void GraphicsPipeline::Compile(const CompileInputs& inputs) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
     } else if (!sdata.vertex_bindings.empty()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
+    }
+    // Multisampled draws place their samples where the guest registers say, set for each draw.
+    const bool uses_sample_locations = UsesSampleLocations();
+    if (uses_sample_locations) {
+        dynamic_states.push_back(vk::DynamicState::eSampleLocationsEXT);
     }
 
     const vk::PipelineDynamicStateCreateInfo dynamic_info = {
@@ -335,6 +348,63 @@ void GraphicsPipeline::Compile(const CompileInputs& inputs) {
                                        ? depth_format
                                        : vk::Format::eUndefined,
     };
+
+    // Color targets with fewer samples than are rasterized, like the single sampled G-buffer of
+    // PS4 Pro checkerboard rendering next to its 2x depth buffer, are covered on GCN by the raster
+    // sample of the same index, which is truncate coverage reduction. NVIDIA otherwise merges the
+    // coverage of all raster samples, and doesn't allow sample shading with that: the G-buffer
+    // pass of inFAMOUS Second Son in Pro mode, which shades per sample, lost the device.
+    // The serialized multisample state keeps no pNext, so the chain is only made here.
+    vk::PipelineMultisampleStateCreateInfo multisampling = sdata.multisampling;
+    multisampling.pNext = nullptr;
+    const vk::PipelineCoverageReductionStateCreateInfoNV coverage_reduction = {
+        .coverageReductionMode = vk::CoverageReductionModeNV::eTruncate,
+    };
+    const vk::SampleCountFlagBits raster_samples = multisampling.rasterizationSamples;
+    vk::SampleCountFlagBits fewest_color_samples = raster_samples;
+    for (u32 i = 0; i < key.num_color_attachments; ++i) {
+        if (key.color_samples[i] != 0 && color_samples[i] < fewest_color_samples) {
+            fewest_color_samples = color_samples[i];
+        }
+    }
+    if (instance.IsCoverageReductionModeSupported() && fewest_color_samples < raster_samples) {
+        const bool has_depth_stencil =
+            key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid ||
+            key.stencil_format != AmdGpu::DepthBuffer::StencilFormat::Invalid;
+        const vk::SampleCountFlags depth_samples =
+            has_depth_stencil ? vk::SampleCountFlags{mixed_samples.depthStencilAttachmentSamples}
+                              : vk::SampleCountFlags{};
+        if (instance.IsMixedSamplesCombinationSupported(vk::CoverageReductionModeNV::eTruncate,
+                                                        raster_samples, fewest_color_samples,
+                                                        depth_samples)) {
+            multisampling.pNext = &coverage_reduction;
+            LOG_INFO(Render_Vulkan,
+                     "Pipeline {} rasterizes {} samples for color targets of {}, covered as on "
+                     "GCN by the raster sample of the same index",
+                     inputs.debug_str, static_cast<u32>(raster_samples),
+                     static_cast<u32>(fewest_color_samples));
+        } else {
+            LOG_WARNING(Render_Vulkan,
+                        "Pipeline {} rasterizes {} samples for color targets of {} and a depth "
+                        "buffer of {}, which the device can't cover as GCN does",
+                        inputs.debug_str, static_cast<u32>(raster_samples),
+                        static_cast<u32>(fewest_color_samples),
+                        static_cast<u32>(depth_samples));
+        }
+    }
+
+    // The locations themselves are dynamic state, so the ones given here are not used.
+    const vk::PipelineSampleLocationsStateCreateInfoEXT sample_locations_state = {
+        .pNext = multisampling.pNext,
+        .sampleLocationsEnable = true,
+        .sampleLocationsInfo{
+            .sampleLocationsPerPixel = raster_samples,
+            .sampleLocationGridSize = {1, 1},
+        },
+    };
+    if (uses_sample_locations) {
+        multisampling.pNext = &sample_locations_state;
+    }
 
     std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments;
     for (u32 i = 0; i < key.num_color_attachments; i++) {
@@ -457,7 +527,7 @@ void GraphicsPipeline::Compile(const CompileInputs& inputs) {
         .pTessellationState = &tessellation_state,
         .pViewportState = &viewport_info,
         .pRasterizationState = &raster_chain.get(),
-        .pMultisampleState = &sdata.multisampling,
+        .pMultisampleState = &multisampling,
         .pDepthStencilState =
             !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
         .pColorBlendState = &color_blending,

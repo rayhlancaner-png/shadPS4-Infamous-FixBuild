@@ -3,8 +3,11 @@
 
 #pragma once
 
+#include <array>
+#include <bit>
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -259,6 +262,42 @@ public:
     bool IsMixedAnySamplesSupported() const {
         return amd_mixed_attachment_samples;
     }
+
+    /// Returns true if pixels rendered with this many samples can have their samples placed
+    /// where the guest places them, the same for each pixel of a grid of this size
+    bool IsSampleLocationsSupported(u32 num_samples) const {
+        return sample_locations && num_samples > 1 &&
+               (sample_locations_properties.sampleLocationSampleCounts &
+                static_cast<vk::SampleCountFlagBits>(num_samples));
+    }
+
+    /// Returns the largest grid of pixels whose sample locations can differ, for this many
+    /// samples
+    vk::Extent2D GetSampleLocationGridSize(u32 num_samples) const {
+        const u32 index = std::bit_width(num_samples) - 1;
+        return index < sample_location_grids.size() ? sample_location_grids[index]
+                                                    : vk::Extent2D{};
+    }
+
+    /// Returns the smallest and largest coordinate a sample location can have in its pixel
+    std::array<float, 2> GetSampleLocationCoordinateRange() const {
+        return {sample_locations_properties.sampleLocationCoordinateRange[0],
+                sample_locations_properties.sampleLocationCoordinateRange[1]};
+    }
+
+    /// Returns true if VK_NV_coverage_reduction_mode is supported, so pipelines can choose how
+    /// rasterization samples map to color attachments with fewer samples
+    bool IsCoverageReductionModeSupported() const {
+        return nv_coverage_reduction_mode;
+    }
+
+    /// Returns true if the device reports this coverage reduction mode, rasterization sample
+    /// count, and color and depth/stencil attachment sample counts as a supported combination.
+    /// Empty depth samples mean there is no depth/stencil attachment.
+    bool IsMixedSamplesCombinationSupported(vk::CoverageReductionModeNV mode,
+                                            vk::SampleCountFlagBits raster_samples,
+                                            vk::SampleCountFlagBits color_samples,
+                                            vk::SampleCountFlags depth_samples) const;
 
     /// Returns true when geometry shaders are supported by the device
     bool IsGeometryStageSupported() const {
@@ -535,6 +574,11 @@ private:
     bool amd_shader_trinary_minmax{};
     bool nv_framebuffer_mixed_samples{};
     bool amd_mixed_attachment_samples{};
+    bool nv_coverage_reduction_mode{};
+    std::vector<vk::FramebufferMixedSamplesCombinationNV> mixed_samples_combinations;
+    bool sample_locations{};
+    vk::PhysicalDeviceSampleLocationsPropertiesEXT sample_locations_properties{};
+    std::array<vk::Extent2D, 5> sample_location_grids{};
     bool shader_atomic_float{};
     bool shader_atomic_float2{};
     bool workgroup_memory_explicit_layout{};

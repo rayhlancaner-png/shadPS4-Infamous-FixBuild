@@ -396,6 +396,22 @@ public:
         Record([=](vk::CommandBuffer cmd) { cmd.writeTimestamp2(stage, pool, query); });
     }
 
+    void beginQuery(vk::QueryPool pool, u32 query, vk::QueryControlFlags flags) const {
+        Record([=](vk::CommandBuffer cmd) { cmd.beginQuery(pool, query, flags); });
+    }
+
+    void endQuery(vk::QueryPool pool, u32 query) const {
+        Record([=](vk::CommandBuffer cmd) { cmd.endQuery(pool, query); });
+    }
+
+    void copyQueryPoolResults(vk::QueryPool pool, u32 first, u32 count, vk::Buffer dst,
+                              vk::DeviceSize offset, vk::DeviceSize stride,
+                              vk::QueryResultFlags flags) const {
+        Record([=](vk::CommandBuffer cmd) {
+            cmd.copyQueryPoolResults(pool, first, count, dst, offset, stride, flags);
+        });
+    }
+
     void beginDebugUtilsLabelEXT(const vk::DebugUtilsLabelEXT& label) const {
         if (!stream) {
             cmdbuf.beginDebugUtilsLabelEXT(label);
@@ -544,6 +560,12 @@ public:
 
     void setLineWidth(float width) const {
         Record([=](vk::CommandBuffer cmd) { cmd.setLineWidth(width); });
+    }
+
+    /// The locations are kept as long as the program runs, so they are recorded by pointer.
+    void setSampleLocationsEXT(const vk::SampleLocationsInfoEXT& info) const {
+        const vk::SampleLocationsInfoEXT* const locations = &info;
+        Record([=](vk::CommandBuffer cmd) { cmd.setSampleLocationsEXT(*locations); });
     }
 
     void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects) const {

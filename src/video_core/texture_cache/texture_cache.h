@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <boost/container/small_vector.hpp>
 #include <mutex>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
@@ -195,6 +196,10 @@ public:
 
     /// Creates a new image with provided image info and copies subresources from image_id
     [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
+
+    /// Returns an image holding a copy of what the image holds now, for a draw sampling an image
+    /// it also draws to. The copy isn't registered: it only stands in for the image in the draw.
+    [[nodiscard]] ImageId CopyForFeedback(ImageId image_id);
 
     /// Reuploads image contents.
     void RefreshImage(Image& image);
@@ -439,12 +444,22 @@ private:
     PageManager& tracker;
     PageTable page_table;
     Common::SlotVector<Image> slot_images;
+    /// Images copies for draws sampling what they draw to are made in, one for each kind of
+    /// image, used again by each such draw.
+    std::vector<ImageId> feedback_copies;
     Common::SlotVector<ImageView> slot_image_views;
     Common::SlotVector<Sampler> slot_samplers;
     BlitHelper blit_helper;
     TileManager tile_manager;
     absl::flat_hash_map<u64, SamplerId> samplers;
     absl::flat_hash_set<ImageId> download_images;
+    /// Copies of images to write back once the GPU made them, all after one wait.
+    struct SyncDownload {
+        Vulkan::StagingBufferRef download;
+        VAddr device_addr;
+        u32 size;
+    };
+    std::vector<SyncDownload> sync_downloads;
     u64 total_used_memory = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
@@ -463,7 +478,17 @@ private:
     struct MetaDataInfo {
         MetaType type;
         s32 clear_mask = -1;
+        /// Images bound with this metadata surface. Several images, such as a depth buffer
+        /// recreated in another format, share one; it stays registered until the last is freed.
+        boost::container::small_vector<ImageId, 2> owners;
     };
+    /// Registers image_id as a user of the metadata surface at address, which keeps its clear
+    /// state if another image registered it already. An image moved to another address leaves
+    /// the old one.
+    void RegisterMeta(VAddr& image_address, VAddr address, MetaType type, s32 clear_mask,
+                      ImageId image_id);
+    /// Removes image_id from the users of the metadata surface at address.
+    void UnregisterMeta(VAddr address, ImageId image_id);
     absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
     std::vector<BindingLookup> binding_lookups;
     /// Changes whenever an image is added to or removed from the page table.

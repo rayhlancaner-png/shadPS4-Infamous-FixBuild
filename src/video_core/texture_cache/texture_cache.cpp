@@ -23,8 +23,11 @@
 
 namespace VideoCore {
 
-static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
-static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
+// Slot ids are 32-bit, and the slots are only reserved address space until used. An open world
+// game in PS4 Pro mode keeps over 60000 views alive after some 40 minutes, as tiled images the GPU
+// wrote can't be freed yet, so 65535 of them ended emulation.
+static constexpr u32 MAX_IMAGES = 1u << 18;
+static constexpr u32 MAX_IMAGE_VIEWS = 1u << 18;
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
 
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
@@ -103,6 +106,19 @@ void TextureCache::ProcessDownloadImages() {
         DownloadImageMemory(image_id, true);
     }
     download_images.clear();
+    if (sync_downloads.empty()) {
+        return;
+    }
+    // All images are copied first and waited for once. Waiting for each, about ten a frame
+    // at every fence, made the GPU thread wait for all GPU work as many times.
+    scheduler.Finish();
+    for (const auto& [download, device_addr, download_size] : sync_downloads) {
+        download.Invalidate();
+        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(device_addr),
+                                                  download.mapped, download_size);
+        buffer_cache.OnBackingWritten(device_addr, download_size);
+    }
+    sync_downloads.clear();
 }
 
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
@@ -132,11 +148,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     };
     runtime.DownloadImage(&image, download.buffer, std::span{&image_download, 1});
     if (sync) {
-        scheduler.Finish();
-        download.Invalidate();
-        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image.info.guest_address),
-                                                  download.mapped, download_size);
-        buffer_cache.OnBackingWritten(image.info.guest_address, download_size);
+        sync_downloads.push_back({download, image.info.guest_address, download_size});
     } else {
         scheduler.DeferPriorityOperation(
             [this, device_addr = image.info.guest_address, download, download_size] {
@@ -535,6 +547,33 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     return new_image_id;
 }
 
+ImageId TextureCache::CopyForFeedback(ImageId image_id) {
+    const ImageInfo& info = slot_images[image_id].info;
+    const auto it = std::ranges::find_if(feedback_copies, [&](ImageId copy_id) {
+        const ImageInfo& copy_info = slot_images[copy_id].info;
+        return copy_info.pixel_format == info.pixel_format && copy_info.type == info.type &&
+               copy_info.size == info.size && copy_info.resources == info.resources &&
+               copy_info.num_samples == info.num_samples &&
+               copy_info.props.is_depth == info.props.is_depth;
+    });
+    ImageId copy_id;
+    if (it != feedback_copies.end()) {
+        copy_id = *it;
+    } else {
+        const ImageInfo copy_info = info;
+        copy_id = slot_images.Insert(instance, runtime, slot_image_views, copy_info);
+        feedback_copies.push_back(copy_id);
+        LOG_INFO(Render_Vulkan,
+                 "Draws sampling a {}x{} {} image they draw to read a copy of it, as made before "
+                 "the draw",
+                 copy_info.size.width, copy_info.size.height,
+                 vk::to_string(copy_info.pixel_format));
+    }
+    // Looked up again, as inserting may have moved the images.
+    runtime.CopyImage(&slot_images[image_id], &slot_images[copy_id]);
+    return copy_id;
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
@@ -678,15 +717,13 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 
     // Register meta data for this color buffer
     if (desc.info.meta_info.cmask_addr) {
-        surface_metas.emplace(desc.info.meta_info.cmask_addr,
-                              MetaDataInfo{.type = MetaType::CMask});
-        image.info.meta_info.cmask_addr = desc.info.meta_info.cmask_addr;
+        RegisterMeta(image.info.meta_info.cmask_addr, desc.info.meta_info.cmask_addr,
+                     MetaType::CMask, -1, image_id);
     }
 
     if (desc.info.meta_info.fmask_addr) {
-        surface_metas.emplace(desc.info.meta_info.fmask_addr,
-                              MetaDataInfo{.type = MetaType::FMask});
-        image.info.meta_info.fmask_addr = desc.info.meta_info.fmask_addr;
+        RegisterMeta(image.info.meta_info.fmask_addr, desc.info.meta_info.fmask_addr,
+                     MetaType::FMask, -1, image_id);
     }
 
     return image.FindView(desc.view_info, false);
@@ -700,10 +737,8 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
 
     // Register meta data for this depth buffer
     if (desc.info.meta_info.htile_addr) {
-        surface_metas.emplace(desc.info.meta_info.htile_addr,
-                              MetaDataInfo{.type = MetaType::HTile,
-                                           .clear_mask = image.info.meta_info.htile_clear_mask});
-        image.info.meta_info.htile_addr = desc.info.meta_info.htile_addr;
+        RegisterMeta(image.info.meta_info.htile_addr, desc.info.meta_info.htile_addr,
+                     MetaType::HTile, image.info.meta_info.htile_clear_mask, image_id);
     }
 
     // If there is a stencil attachment, link depth and stencil.
@@ -1150,6 +1185,36 @@ bool TextureCache::ReleaseMemoryForAllocation() {
     return num_freed != 0;
 }
 
+void TextureCache::RegisterMeta(VAddr& image_address, VAddr address, MetaType type,
+                                s32 clear_mask, ImageId image_id) {
+    if (image_address != 0 && image_address != address) {
+        UnregisterMeta(image_address, image_id);
+    }
+    image_address = address;
+    auto [it, inserted] =
+        surface_metas.try_emplace(address, MetaDataInfo{.type = type, .clear_mask = clear_mask});
+    auto& owners = it->second.owners;
+    if (std::ranges::find(owners, image_id) == owners.end()) {
+        owners.push_back(image_id);
+    }
+}
+
+void TextureCache::UnregisterMeta(VAddr address, ImageId image_id) {
+    const auto it = surface_metas.find(address);
+    if (it == surface_metas.end()) {
+        return;
+    }
+    auto& owners = it->second.owners;
+    const auto owner = std::ranges::find(owners, image_id);
+    if (owner == owners.end()) {
+        return;
+    }
+    owners.erase(owner);
+    if (owners.empty()) {
+        surface_metas.erase(it);
+    }
+}
+
 void TextureCache::DeleteImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(image.IsUntracked(), "Image was not untracked");
@@ -1157,14 +1222,15 @@ void TextureCache::DeleteImage(ImageId image_id) {
 
     // Remove any registered meta areas.
     const auto& meta_info = image.info.meta_info;
+    // Another image can still use them, a depth buffer recreated in another format for one.
     if (meta_info.cmask_addr) {
-        surface_metas.erase(meta_info.cmask_addr);
+        UnregisterMeta(meta_info.cmask_addr, image_id);
     }
     if (meta_info.fmask_addr) {
-        surface_metas.erase(meta_info.fmask_addr);
+        UnregisterMeta(meta_info.fmask_addr, image_id);
     }
     if (meta_info.htile_addr) {
-        surface_metas.erase(meta_info.htile_addr);
+        UnregisterMeta(meta_info.htile_addr, image_id);
     }
 
     {

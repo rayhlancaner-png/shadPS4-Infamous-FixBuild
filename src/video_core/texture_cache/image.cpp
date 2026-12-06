@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <deque>
 #include <memory>
 #include "common/assert.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -162,17 +163,35 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
         }
     }
 
+    // A multisampled depth buffer can be drawn to with the sample locations the guest sets, and
+    // has to be made for that.
+    const bool wants_sample_locations = info.props.is_depth && info.num_samples > 1 &&
+                                        instance.IsSampleLocationsSupported(info.num_samples);
+    if (wants_sample_locations) {
+        flags |= vk::ImageCreateFlagBits::eSampleLocationsCompatibleDepthEXT;
+    }
+
     constexpr auto tiling = vk::ImageTiling::eOptimal;
     const auto supported_format = instance.GetSupportedFormat(info.pixel_format, format_features);
-    const vk::PhysicalDeviceImageFormatInfo2 format_info{
+    vk::PhysicalDeviceImageFormatInfo2 format_info{
         .format = supported_format,
         .type = ConvertImageType(info.type),
         .tiling = tiling,
         .usage = usage_flags,
         .flags = flags,
     };
-    const auto image_format_properties =
+    auto image_format_properties =
         instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+    if (wants_sample_locations && image_format_properties.result != vk::Result::eSuccess) {
+        LOG_WARNING(Render_Vulkan, "Depth format {} can't be made for custom sample locations",
+                    vk::to_string(supported_format));
+        flags &= ~vk::ImageCreateFlagBits::eSampleLocationsCompatibleDepthEXT;
+        format_info.flags = flags;
+        image_format_properties =
+            instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+    }
+    sample_locations_compatible =
+        static_cast<bool>(flags & vk::ImageCreateFlagBits::eSampleLocationsCompatibleDepthEXT);
     if (image_format_properties.result == vk::Result::eErrorFormatNotSupported) {
         LOG_ERROR(Render_Vulkan, "image format {} type {} is not supported (flags {}, usage {})",
                   vk::to_string(supported_format), vk::to_string(format_info.type),
@@ -251,6 +270,50 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
     last.valid = !(dst_mask & WriteAccessFlags);
 }
 
+const vk::SampleLocationsInfoEXT* Image::InternSampleLocations(
+    vk::SampleCountFlagBits samples, vk::Extent2D grid,
+    std::span<const vk::SampleLocationEXT> locations) {
+    struct Entry {
+        vk::SampleLocationsInfoEXT info;
+        std::array<vk::SampleLocationEXT, MaxSampleLocations> locations;
+    };
+    // Barriers point at these until they are recorded, so they are never moved or freed. A game
+    // uses few sets of them.
+    static std::deque<Entry> entries;
+    ASSERT(locations.size() <= MaxSampleLocations);
+    const auto same_location = [](const vk::SampleLocationEXT& a, const vk::SampleLocationEXT& b) {
+        return a.x == b.x && a.y == b.y;
+    };
+    for (const Entry& entry : entries) {
+        if (entry.info.sampleLocationsPerPixel == samples &&
+            entry.info.sampleLocationGridSize == grid &&
+            entry.info.sampleLocationsCount == locations.size() &&
+            std::equal(locations.begin(), locations.end(), entry.locations.begin(),
+                       same_location)) {
+            return &entry.info;
+        }
+    }
+    Entry& entry = entries.emplace_back();
+    std::ranges::copy(locations, entry.locations.begin());
+    entry.info = vk::SampleLocationsInfoEXT{
+        .sampleLocationsPerPixel = samples,
+        .sampleLocationGridSize = grid,
+        .sampleLocationsCount = static_cast<u32>(locations.size()),
+        .pSampleLocations = entry.locations.data(),
+    };
+    return &entry.info;
+}
+
+const vk::SampleLocationsInfoEXT* Image::LayoutTransitionSampleLocations(
+    vk::ImageLayout old_layout, vk::ImageLayout new_layout) const {
+    // A depth image keeps its depth for the sample locations it was drawn with, which a layout
+    // transition has to be told to read it right.
+    if (!sample_locations || old_layout == new_layout || old_layout == vk::ImageLayout::eUndefined) {
+        return nullptr;
+    }
+    return sample_locations;
+}
+
 void Image::TransitionStates(Barriers& barriers, vk::ImageLayout dst_layout,
                              vk::AccessFlags2 dst_mask, vk::PipelineStageFlags2 dst_stage,
                              std::optional<SubresourceRange> subres_range) {
@@ -302,6 +365,7 @@ void Image::TransitionStates(Barriers& barriers, vk::ImageLayout dst_layout,
 
                 if (!is_current(state)) {
                     barriers.emplace_back(vk::ImageMemoryBarrier2{
+                        .pNext = LayoutTransitionSampleLocations(state.layout, dst_layout),
                         .srcStageMask = state.pl_stage,
                         .srcAccessMask = state.access_mask,
                         .dstStageMask = dst_stage,
@@ -345,6 +409,7 @@ void Image::TransitionStates(Barriers& barriers, vk::ImageLayout dst_layout,
         }
     } else { // Full resource transition
         barriers.emplace_back(vk::ImageMemoryBarrier2{
+            .pNext = LayoutTransitionSampleLocations(last_state.layout, dst_layout),
             .srcStageMask = last_state.pl_stage,
             .srcAccessMask = last_state.access_mask,
             .dstStageMask = dst_stage,

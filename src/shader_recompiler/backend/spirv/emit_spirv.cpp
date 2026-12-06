@@ -341,7 +341,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
              info.loads.Get(IR::Attribute::BaryCoordSmoothSample))) {
             ctx.AddCapability(spv::Capability::SampleRateShading);
         }
-        if (info.loads.GetAny(IR::Attribute::RenderTargetIndex)) {
+        if (info.loads.GetAny(IR::Attribute::RenderTargetIndex) ||
+            runtime_info.hw.fs.id_buffer == IdBufferMode::ObjectAndPrimitive) {
             ctx.AddCapability(spv::Capability::Geometry);
         }
         if (info.stores.Get(IR::Attribute::StencilRef) && profile.supports_shader_stencil_export) {

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cstdlib>
 #include "common/assert.h"
 #include "common/logging/formatter.h"
 #include "core/emulator_settings.h"
@@ -110,6 +112,17 @@ void EndCapture() {
     }
 
     if (capture_state == CaptureState::InProgress) {
+        // SHADPS4_RDOC_SUBMITS=N keeps the capture going over N submit-done intervals, so a
+        // capture can hold a whole game frame even when the game splits it over several.
+        static int submits_left = -1;
+        if (submits_left < 0) {
+            const char* env = std::getenv("SHADPS4_RDOC_SUBMITS");
+            submits_left = env ? std::max(1, std::atoi(env)) : 1;
+        }
+        if (--submits_left > 0) {
+            return;
+        }
+        submits_left = -1;
         rdoc_api->EndFrameCapture(nullptr, nullptr);
         capture_state = CaptureState::Idle;
     }

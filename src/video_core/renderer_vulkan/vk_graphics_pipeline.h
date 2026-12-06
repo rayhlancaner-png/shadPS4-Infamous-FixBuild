@@ -54,6 +54,8 @@ struct GraphicsPipelineKey {
         AmdGpu::ClipSpace clip_space : 1;
         AmdGpu::ProvokingVtxLast provoking_vtx_last : 1;
         u32 depth_clip_enable : 1;
+        /// The PS4 Pro ID buffer is written next to the color targets, in color buffer 7.
+        u32 id_buffer : 1;
     };
 
     GraphicsPipelineKey() {
@@ -100,6 +102,12 @@ public:
     const GraphicsPipelineKey& GetGraphicsKey() const {
         return key;
     }
+
+    /// Returns how many samples each pixel is rasterized with.
+    vk::SampleCountFlagBits RasterSamples() const;
+
+    /// Returns true if each draw sets where the samples of its pixels are.
+    bool UsesSampleLocations() const;
 
     /// Gets the attributes and bindings for vertex inputs.
     template <typename Attribute, typename Binding>

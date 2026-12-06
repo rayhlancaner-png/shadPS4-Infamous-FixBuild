@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -76,6 +78,10 @@ public:
     /// Marks buffer memory a game thread is about to write as CPU modified ahead of it.
     void InvalidateBuffersAhead(VAddr addr, u64 size);
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
+
+    /// Reads a label the GPU waits on without copying back what the GPU wrote around it, if the
+    /// GPU wrote none of its bytes. Returns false if it has to be read the usual way.
+    bool ReadLabel(VAddr addr, u32& value);
     /// Notes memory written past its page protection, like fence values.
     void OnBackingWritten(VAddr addr, u64 size);
     bool IsMapped(VAddr addr, u64 size);
@@ -87,6 +93,23 @@ public:
     void Finish();
     void OnSubmit();
     void OnFence();
+
+    /// Handles a PIXEL_PIPE_STAT_DUMP event, the begin or the end of a query of the game: at the
+    /// end the GPU writes the ZPASS sample counters of the given number of counter pairs for the
+    /// samples drawn since the begin. Returns false if occlusion queries are not available, so the
+    /// caller writes stand-ins.
+    bool DumpOcclusionCounters(VAddr address, u32 num_counter_pairs);
+
+    /// Stops counting samples for the ZPASS counters until the game's next draw, so passes of the
+    /// emulator's own, like scaling the frame shown, aren't counted.
+    void PauseOcclusionCounting() {
+        EndOcclusionSegment();
+    }
+
+    /// Called for each frame the game flips. A file named trace_frame put in the user directory
+    /// has the next whole frame traced: each of its draws and dispatches logged with what they
+    /// draw to and read from.
+    void OnGuestFlip(VAddr shown_address);
 
     PipelineCache& GetPipelineCache() {
         return pipeline_cache;
@@ -109,6 +132,12 @@ public:
 private:
     void PrepareRenderState(const GraphicsPipeline* pipeline);
     RenderState BeginRendering(const GraphicsPipeline* pipeline);
+
+    /// Returns where the guest places the samples of the draw's pixels, if the pipeline sets them.
+    const vk::SampleLocationsInfoEXT* GuestSampleLocations(const GraphicsPipeline* pipeline);
+
+    /// Sets what the draw writes to the PS4 Pro ID buffer, if it writes it.
+    void SetIdBufferObject(const GraphicsPipeline* pipeline);
     void Resolve();
     void DepthStencilCopy(bool is_depth, bool is_stencil);
     void EliminateFastClear();
@@ -148,6 +177,22 @@ private:
     bool IsComputeMetaClear(const Pipeline* pipeline);
     bool IsComputeImageCopy(const Pipeline* pipeline);
     bool IsComputeImageClear(const Pipeline* pipeline);
+
+    /// Starts counting the samples of the draws recorded from now on in an occlusion query of its
+    /// own, a segment, unless one is counting already. Ends the render pass to do so.
+    void BeginOcclusionSegment();
+    /// Ends the segment counting, if any. Ends the render pass to do so.
+    void EndOcclusionSegment();
+    /// Has the GPU write the counters of a query of the game whose begin counters are at the
+    /// address, from the segments counted since.
+    void WriteOcclusionCounters(VAddr address, u32 num_pairs, u64 first_segment);
+
+    bool IsTracing() const {
+        return trace_state == TraceState::Tracing;
+    }
+    /// Logs a command of the frame traced, with the render targets if it draws, and the textures
+    /// bound for it since the last one.
+    void TraceCommand(std::string_view kind, const Pipeline* pipeline, bool draws);
 
 private:
     friend class VideoCore::BufferCache;
@@ -234,6 +279,11 @@ private:
     RenderTargetInputs last_render_target_inputs{};
 
     bool attachment_feedback_loop{};
+    /// The sample locations of the draw being recorded, if its pipeline sets them.
+    const vk::SampleLocationsInfoEXT* sample_locations{};
+    bool warned_sample_location_grid{};
+    /// The object ID the last draw writing the ID buffer got. It counts the draws of a frame.
+    u32 id_buffer_object{};
     bool needs_barrier{};
     /// Whether the draw being made reads memory in ways no accesses are kept for.
     bool untracked_access{};
@@ -245,6 +295,50 @@ private:
     std::unique_ptr<Scheduler> async_scheduler;
     u64 async_tick_waited{};
     u64 graphics_tick_waited{};
+
+    /// Occlusion queries for the game's ZPASS counters. A query of the game is a pair of dumps to
+    /// its results, one to the begin counters of its counter pairs and one, 8 bytes on, to their
+    /// end counters, and the game adds up end minus begin of each pair. Here the draws between the
+    /// two are counted in segments, each an occlusion query that ends at a dump or at the end of a
+    /// command buffer, and at the end dump the GPU writes the begin counters as 0 and the samples
+    /// of each segment as the end counter of a pair of its own, in order with the game's commands.
+    struct OpenOcclusionQuery {
+        /// Where the begin counters were dumped to.
+        VAddr address;
+        /// The first segment counted for it.
+        u64 first_segment;
+    };
+    static constexpr u32 NumOcclusionQueries = 4096;
+    /// Queries begun and not ended kept at most, the oldest dropped for a new one.
+    static constexpr size_t MaxOpenOcclusionQueries = 256;
+    vk::UniqueQueryPool occlusion_pool;
+    vk::QueryControlFlags occlusion_control{};
+    /// Whether the game dumped counters yet.
+    bool occlusion_used{};
+    /// The segment counting, if any.
+    bool occlusion_counting{};
+    u32 occlusion_query{};
+    u64 occlusion_segments_begun{};
+    std::vector<OpenOcclusionQuery> open_occlusion_queries;
+    struct {
+        u64 begun;
+        u64 ended;
+        u64 dropped;
+        u64 too_many_segments;
+        u64 segments;
+    } occlusion_stats{};
+
+    enum class TraceState {
+        Idle,
+        Armed,
+        Tracing,
+    };
+    TraceState trace_state{};
+    /// Whether the draw having its textures bound reads a copy of an image it also draws to.
+    bool copy_feedback_reads{};
+    u32 trace_index{};
+    u32 trace_poll{};
+    std::string trace_textures;
 };
 
 } // namespace Vulkan

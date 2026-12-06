@@ -232,6 +232,16 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
+bool Liverpool::TestWaitRegMem(const PM4CmdWaitRegMem& wait_reg_mem) {
+    if (wait_reg_mem.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory && rasterizer) {
+        u32 value;
+        if (rasterizer->ReadLabel(wait_reg_mem.Address<VAddr>(), value)) {
+            return wait_reg_mem.TestValue(value);
+        }
+    }
+    return wait_reg_mem.Test(regs.reg_array);
+}
+
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb) {
     FIBER_ENTER(dcb_task_name);
     ++sync_count;
@@ -661,7 +671,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // immediately
                     regs.cp_strmout_cntl.offset_update_done = 1;
                 } else if (event->event_index.Value() == EventIndex::ZpassDone) {
-                    if (event->event_type.Value() == EventType::PixelPipeStatDump) {
+                    if (event->event_type.Value() == EventType::PixelPipeStatDump &&
+                        rasterizer &&
+                        rasterizer->DumpOcclusionCounters(event->Address<VAddr>(),
+                                                          num_counter_pairs)) {
+                        // Written with the samples the GPU counted once it ran the work before.
+                    } else if (event->event_type.Value() == EventType::PixelPipeStatDump) {
+                        // Stand-ins that tell the game everything drawn was visible.
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
                         u64* results = event->Address<u64*>();
@@ -808,7 +824,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 ++sync_count;
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
-                if (wait_reg_mem->Test(regs.reg_array)) {
+                const auto test = [&] { return TestWaitRegMem(*wait_reg_mem); };
+                if (test()) {
                     break;
                 }
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
@@ -826,7 +843,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     ++sync_count;
                     break;
                 }
-                while (!wait_reg_mem->Test(regs.reg_array)) {
+                while (!test()) {
                     YIELD_GFX();
                 }
                 ++sync_count;
@@ -1141,7 +1158,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             ++sync_count;
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
-            while (!wait_reg_mem->Test(regs.reg_array)) {
+            while (!TestWaitRegMem(*wait_reg_mem)) {
                 YIELD_ASC(vqid);
             }
             ++sync_count;

@@ -619,6 +619,19 @@ u64 BufferCache::CollectDownloads(const Buffer* arena, VAddr device_addr, u64 si
     return total_size_bytes;
 }
 
+bool BufferCache::IsBackingCurrent(VAddr addr, u64 size) const {
+    if (gpu_modified_ranges.Intersects(addr, size)) {
+        return false;
+    }
+    for (const auto& readback : readbacks) {
+        if (readback->start < addr + size && addr < readback->end &&
+            !readback->applied.load(std::memory_order_acquire)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void BufferCache::MarkGpuModifiedRange(VAddr device_addr, u64 size) {
     // Buffers written by every draw or dispatch are usually still marked from the last one, and
     // marking them again changes nothing but costs a tree update. Finding that out in the tree

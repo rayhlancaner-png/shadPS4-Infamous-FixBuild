@@ -55,6 +55,14 @@ public:
 
     void InlineData(VideoCore::Buffer* dst, u64 offset, u32 value);
 
+    /// Writes the data to the buffer in order with the commands around it.
+    void UpdateBuffer(const VideoCore::Buffer* dst, u64 offset, std::span<const u8> data);
+
+    /// Copies 32 bit results of the queries to the buffer, one every stride bytes, once they are
+    /// available.
+    void CopyQueryResults(vk::QueryPool pool, u32 first_query, u32 num_queries,
+                          const VideoCore::Buffer* dst, u64 offset, u64 stride);
+
     bool Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                  vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
                  std::optional<VideoCore::SubresourceRange> subres_range = {});

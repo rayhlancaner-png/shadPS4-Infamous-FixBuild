@@ -182,6 +182,15 @@ struct PsColorBuffer {
     bool operator==(const PsColorBuffer& other) const = default;
 };
 
+/// What the PS4 Pro hardware writes to the ID buffer for each sample a draw covers.
+enum class IdBufferMode : u8 {
+    None,
+    /// The object ID of the draw and the ID of the primitive in it.
+    ObjectAndPrimitive,
+    /// The object ID alone, where the host primitive ID isn't the guest's.
+    Object,
+};
+
 struct HwFragmentRuntimeInfo {
     struct PsInput {
         u8 param_index;
@@ -210,6 +219,7 @@ struct HwFragmentRuntimeInfo {
     bool front_face_all_bits{false};
     bool dual_source_blending{false};
     bool clip_distance_emulation{false};
+    IdBufferMode id_buffer{IdBufferMode::None};
 
     bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {
         return std::ranges::equal(color_buffers, other.color_buffers) &&
@@ -219,6 +229,7 @@ struct HwFragmentRuntimeInfo {
                front_face_all_bits == other.front_face_all_bits &&
                dual_source_blending == other.dual_source_blending &&
                clip_distance_emulation == other.clip_distance_emulation &&
+               id_buffer == other.id_buffer &&
                std::ranges::equal(inputs.begin(), inputs.begin() + num_inputs, other.inputs.begin(),
                                   other.inputs.begin() + num_inputs);
     }
